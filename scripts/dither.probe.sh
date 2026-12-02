@@ -24,7 +24,7 @@ smoothing = 0.001
 [dither]
 music = ${HG_MUSIC:-false}
 size = ${HG_SIZE:-1.0}
-dot = ${HG_DOT:-0.6}
+dot = ${HG_DOT:-0.5}
 reach = ${HG_REACH:-1.0}
 speed = ${HG_SPEED:-1.0}
 chaos = ${HG_CHAOS:-1.0}

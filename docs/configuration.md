@@ -219,8 +219,8 @@ music = true          # each wave swells with its own band (the bass heavily, th
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 
 [dither]
-size = 1.0            # how big a cell of the dither is (0.5-6); 1 is 5 px on a 4K screen
-dot = 0.6             # how much of its cell a dot fills (0.2-1); a pixel is always left clear either side
+size = 1.0            # how big a cell of the dither is (0.5-8); 1 is 4 px on a 4K screen
+dot = 0.5             # how much of its cell a dot fills (0.2-1); a pixel is always left clear either side
 reach = 1.0           # how far out the halo goes (0.2-16); 1 is a fortieth of the screen's height
 chaos = 1.0           # how wild it is (0-3): how far the dots are thrown about as they fly to a newly
                       #   focused window, and how far moving or resizing a window shakes its halo loose;

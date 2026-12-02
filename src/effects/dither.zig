@@ -419,12 +419,12 @@ pub const Context = struct {
         var music = try spectral.Analyzer.init(allocator, params);
         errdefer music.deinit(allocator);
 
-        // A cell is a 430th of the screen's height: 5 px on a 4K screen,
-        // and the dot in it 3.
-        const size = std.math.clamp(params.getFloat("size", 1.0), 0.5, 6.0);
-        const pitch = @max(3.0, @round(h / 430.0 * size));
+        // A cell is a 540th of the screen's height: 4 px on a 4K screen,
+        // and the dot in it 2.
+        const size = std.math.clamp(params.getFloat("size", 1.0), 0.5, 8.0);
+        const pitch = @max(3.0, @round(h / 540.0 * size));
         // A whole number of pixels, and at least one clear either side.
-        const fill = std.math.clamp(params.getFloat("dot", 0.6), 0.2, 1.0);
+        const fill = std.math.clamp(params.getFloat("dot", 0.5), 0.2, 1.0);
         const side = std.math.clamp(@round(pitch * fill), 1.0, pitch - 2.0);
         return .{
             .allocator = allocator,
