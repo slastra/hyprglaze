@@ -23,7 +23,7 @@ scripts/hypr-harness.sh scripts/orbs.probe.sh          # the spheres round two w
 scripts/hypr-harness.sh scripts/memphis.probe.sh       # the print round two windows, a focus change, the cursor
 scripts/hypr-harness.sh scripts/darkwave.probe.sh      # the lamp board, a focus ring, a window's bow wave, the cursor's wake
 scripts/hypr-harness.sh scripts/skein.probe.sh         # the ribbons round two windows, a focus change, a pluck
-scripts/hypr-harness.sh scripts/dither.probe.sh        # the halo, the dots flying on a focus change, a resize, the cursor
+scripts/hypr-harness.sh scripts/dither.probe.sh        # the halo, its layers flying on a focus change, a resize, the cursor
 HG_EFFECT=flux scripts/hypr-harness.sh scripts/effect.probe.sh   # any effect, a run of grabs
 ```
 

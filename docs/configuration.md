@@ -219,15 +219,18 @@ music = true          # each wave swells with its own band (the bass heavily, th
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 
 [dither]
-size = 1.0            # how big a cell of the dither is (0.5-4); 1 is 8 px on a 4K screen
-dot = 0.7             # how much of its cell a dot fills (0.2-1; 1 = the dots touch)
-reach = 1.0           # how far out the halo goes (0.1-4); 1 is a tenth of the screen's height
+size = 1.0            # how big a cell of the dither is (0.5-6); 1 is 5 px on a 4K screen
+dot = 0.6             # how much of its cell a dot fills (0.2-1); a pixel is always left clear either side
+reach = 1.0           # how far out the halo goes (0.2-16); 1 is a fortieth of the screen's height
+chaos = 1.0           # how wild it is (0-3): how far the dots are thrown about as they fly to a newly
+                      #   focused window, and how far moving or resizing a window shakes its halo loose;
+                      #   0 = straight flights, and a halo that follows its window exactly
 speed = 1.0           # how fast the dots fly on a focus change (0.3-4)
 round = 0.0           # the dots' corners: 0 = squares, 1 = discs
 from = 5              # the color against the window's frame, as a palette slot (-1 = the foreground)
 to = 4                # the color at the fringe, as a palette slot
-music = true          # the dots swell toward filling their cells: the ring against the frame with
-                      #   the bass, each ring out with the next band up, the fringe with the top
+music = true          # the tone swells and more dots light: the ring against the frame with the bass,
+                      #   each ring out with the next band up, the fringe with the top
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 
 [glitch]

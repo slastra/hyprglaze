@@ -3,16 +3,9 @@ const shader_mod = @import("../core/shader.zig");
 const config_mod = @import("../core/config.zig");
 const effects = @import("../effects.zig");
 const spectral = @import("spectral.zig");
-const geometry = @import("geometry.zig");
 
 const Uniforms = @import("uniforms.zig").Uniforms;
 const WindowRect = shader_mod.ShaderProgram.WindowRect;
-
-const c = @import("c");
-
-const log = std.log.scoped(.dither);
-
-const max_windows = 32;
 
 // A halo of dither dots round the focused window. The halo is a tone that
 // is full at the window's frame and falls away with distance, printed in
@@ -21,728 +14,107 @@ const max_windows = 32;
 // the cell's threshold. Close in the dots are a solid grid, then a grid
 // with holes, a checkerboard, and at the fringe a few lone dots.
 //
-// The lattice belongs to the window. It is stretched by a hair so a whole
-// number of cells spans the window each way, which puts the first ring of
-// dots flush against all four sides at once, whatever the window's size.
-// That number is always odd, and a cell's threshold is taken by counting
-// in from the nearer edge, so the pattern is the same at all four corners
-// and mirrors itself about the middle column and the middle row. Its tone
-// comes from how far out it is.
+// Nothing is kept of the dots. The whole picture is a filter, worked out
+// afresh for every pixel from one rectangle (shaders/dither.frag):
 //
-// The dots are things, not pixels. Each is bound to one cell and is drawn
-// toward it as a weight on a critically damped spring, following a leader
-// that itself eases toward the cell, so a dot starts gently, flies, and
-// settles without overshooting. Both are stepped exactly (the closed form
-// of the spring over the frame), so uneven frames cannot pump them. What
-// is stepped is how far the dot is from its cell, not where it is on the
-// screen: a window that moves or animates while dots are on their way to
-// it carries them with it, and they arrive as it does.
+//   - The lattice is fitted to the rectangle: stretched by a hair so a
+//     whole, odd number of cells spans it each way, which puts the first
+//     ring of dots flush against all four sides at once.
+//   - A cell's threshold is taken by counting in from the nearer edge, so
+//     the pattern is the same at all four corners and mirrors itself
+//     about the middle column and the middle row.
+//   - Its tone comes from how far out it is.
 //
-// When the cells that should be lit change, the dots are dealt out again
-// by one rule:
+// So the halo is always whole and exact for whatever rectangle it is
+// given: each side's dots stay with that side, and columns come and go
+// in the middle.
 //
-//   - a dot whose cell is still lit keeps it;
-//   - the dots left without a cell and the cells left without a dot are
-//     each put in order round their own middle (by direction, then by
-//     how far out) and paired off rank for rank. If there are more cells
-//     than dots a dot splits, the copies leaving from the same spot; if
-//     there are more dots than cells several land on one cell and all
-//     but one are dropped there, where nobody can see;
-//   - with no dots to send, the new cells' dots grow where they stand,
-//     and with no cells to go to, the spare dots shrink away.
+// For the dots to fly when focus moves, the halo is dealt out into
+// `layers` layers, every cell belonging to one of them by a hash of its
+// place. Each layer is the same filter run on a rectangle of its own.
+// At rest the rectangles are all the focused window's, and the layers
+// add up to the one halo. When focus moves, each rectangle sets off for
+// the new window in its own time, at its own pace and along its own arc,
+// drawn as a weight on a spring after a leader that itself eases onto
+// the window, so it starts gently. It is thrown off its line as it
+// leaves, any way at all, and swells or shrinks a little on the way; the
+// quick ones are on springs a little short of fully damped, and run on
+// past the window before they settle. A layer's dots ride with its rectangle, so they
+// really do travel, a couple of dozen loose flights of them strung out
+// and scattered along the way, and knit the halo again where they land.
+// (With `chaos` at 0 they fly straighter, on fully damped springs, and
+// settle without overshooting.)
 //
-// Focus moving to another window is the whole rule at once: a new
-// lattice, so no cell is kept, and every dot flies. They leave in a wave,
-// the side nearest the new window first, fan out a little on the way and
-// knit the new halo. A window being resized is the same rule in small:
-// each side's dots stay with that side, the lattice gains or loses a pair
-// of columns in the middle, where new dots grow or spare ones shrink, and
-// the dots between close up by a fraction of a cell. A window being moved
-// is nothing at all: the lattice rides with it.
+// What is stepped is how far a rectangle is from the focused window's,
+// not where it is on the screen, and it is stepped exactly (the closed
+// form of the spring over the frame). So uneven frames cannot pump it, a
+// window that moves or animates while layers are on their way carries
+// them with it, and focus moving again mid-flight just gives them
+// somewhere new to go. Until a layer sets off it stays with the window
+// it was on, so a window sliding away with its workspace keeps its halo
+// until the halo leaves.
 //
-// Until a dot leaves it stays with the window it was on, so a window
-// sliding off with its workspace takes its waiting dots along.
+// A window that is moved or resized shakes its halo loose. Every layer
+// at rest on it is left where it was, in place and in size, and thrown a
+// little its own way for every pixel the window goes; then it comes back
+// on a spring of its own that is looser than a flight's and not fully
+// damped, so it overshoots and wobbles in. Two dozen of them doing that
+// out of step is the halo flying apart and gathering again. `chaos`
+// says how much of this there is: at 0 the halo follows the window
+// exactly.
 //
-// A dot is drawn whole or not at all: one that a window's edge would cut
-// in two (any window's, not only the focused one's) shrinks to nothing,
-// so no slivers of dots line the gaps of a tiled desktop. Under a window
-// the dots are all there, for whatever of them shows through it.
+// A layer on its way is not printed where its rectangle is to the pixel
+// but on the focused window's own lattice: its rectangle is set to the
+// nearest whole number of that lattice's cells, in place and in size. So
+// its dots are always on cells that the halo has, moving from one to the
+// next as pixels do on a raster screen, and two layers can never print
+// the pattern a pixel or two out of step with each other. (They did, in
+// the last moments of a flight, as each crept onto the window: the halo
+// seemed to echo and wobble.)
 //
-// In music the dots swell toward filling their cells, each ring out from
-// the window with its own band: the bass against the frame, the top at
-// the fringe. The cursor does the same to the dots it passes over.
+// With nothing focused the tone sinks and the dots go out in the
+// dither's own order, the fringe first; they come back the same way.
 //
-// The dots are drawn as instanced squares into a layer that
-// shaders/dither.frag lays over the background. Lengths are px, up from
-// the bottom of the screen.
+// In music the tone swells, each ring out from the window with its own
+// band: the bass against the frame, the top at the fringe. The cursor
+// swells the tone round itself. Lengths are px, up from the bottom of
+// the screen.
 
-/// Lit cells, and so dots, at most.
-pub const max_cells = 48_000;
-/// Windows remembered: the focused one and those dots are still leaving.
-const n_frames = 8;
-/// Classes of spring stiffness, so a frame works out a few exponentials
-/// rather than one a dot.
-const n_paces = 16;
-/// Never longer than this between a dot being told to go and its going,
-/// which is what keeps `n_frames` enough: focus cannot change that many
-/// times in so short a while.
-const max_wait: f32 = 0.6;
-/// Seconds a dot takes to grow or to shrink away.
-const grow_secs: f32 = 0.28;
-/// How steeply the tone falls away from the frame.
-const tone_gamma: f32 = 1.7;
+/// Layers the halo is dealt into. Must match LAYERS in the shader.
+pub const layers = 24;
+/// Never longer than this between a layer being told to go and its going.
+const max_wait: f32 = 0.5;
+/// Seconds over which a layer setting off is given its throw: at once
+/// would be a jump.
+const throw_secs: f32 = 0.14;
+/// Seconds the tone takes to sink or to rise when focus is lost or found.
+const fade_secs: f32 = 0.45;
 
-/// The 8x8 Bayer matrix: every number from 0 to 63 once, laid out so any
-/// run of them from 0 up is as evenly spread as it can be.
-pub fn bayer(x: i32, y: i32) u8 {
-    const xs: u32 = @intCast(@mod(x, 8));
-    const ys: u32 = @intCast(@mod(y, 8));
-    var v: u32 = 0;
-    inline for (0..3) |b| {
-        const xb = (xs >> b) & 1;
-        const yb = (ys >> b) & 1;
-        v |= (((xb ^ yb) << 1) | yb) << (2 * (2 - b));
-    }
-    return @intCast(v);
+/// x, y (the bottom left corner), width, height.
+pub const Rect = [4]f32;
+
+/// How many cells of about `pitch` span `len`: the nearest odd number, so
+/// there is a middle one.
+pub fn count(len: f32, pitch: f32) f32 {
+    return 2.0 * @max(0.0, @round(0.5 * (len / pitch - 1.0))) + 1.0;
 }
 
-/// A window's lattice: so many cells across it and up it, the same pitch
-/// carried on outside.
-pub const Lattice = struct {
-    /// The window's left edge and top edge.
-    x: f32 = 0,
-    top: f32 = 0,
-    w: f32 = 1,
-    h: f32 = 1,
-    /// Cells across the window and down it.
-    nx: i32 = 1,
-    ny: i32 = 1,
-    /// A dot's side, for setting it on whole pixels.
-    side: f32 = 0,
-    /// The pitch the lattice would have if it were not stretched to fit.
-    pitch: f32 = 8,
+/// A rectangle and the cells across and up it.
+pub const Printed = struct { rect: Rect, n: [2]f32 };
 
-    /// How many cells of about `pitch` span `len`: the nearest odd
-    /// number, so there is a middle one.
-    pub fn count(len: f32, pitch: f32) i32 {
-        return 2 * @max(0, @as(i32, @intFromFloat(@round(0.5 * (len / pitch - 1.0))))) + 1;
+/// `r` set on the lattice of `target`: moved and resized to the nearest
+/// whole number of that lattice's cells, an odd number of them each way.
+pub fn registered(target: Rect, r: Rect, pitch: f32) Printed {
+    var out: Printed = undefined;
+    inline for (0..2) |a| {
+        const cells = count(target[2 + a], pitch);
+        const step = target[2 + a] / cells;
+        const n = @max(1.0, cells + 2.0 * @round((r[2 + a] - target[2 + a]) / (2.0 * step)));
+        out.rect[a] = target[a] + @round((r[a] - target[a]) / step) * step;
+        out.rect[2 + a] = n * step;
+        out.n[a] = n;
     }
-
-    /// Cell `i` of `n` counted in from whichever edge is nearer, for its
-    /// threshold: 0 just inside either edge, negative outside.
-    pub fn fold(n: i32, i: i32) i32 {
-        return if (i <= @divFloor(n - 1, 2)) i else n - 1 - i;
-    }
-
-    /// What cell `i` of `n` is called once there are `to` of them: the
-    /// cells past the middle keep their place from the far edge.
-    pub fn renumber(n: i32, to: i32, i: i32) i32 {
-        return if (i <= @divFloor(n - 1, 2)) i else i + to - n;
-    }
-
-    pub fn place(self: *Lattice, win: WindowRect) void {
-        self.x = @round(win.x);
-        self.top = @round(win.y + win.h);
-        self.w = @max(1.0, @round(win.w));
-        self.h = @max(1.0, @round(win.h));
-    }
-
-    /// The middle of the dot in cell (ix, iy): column 0 is the first
-    /// inside the window's left edge, row 0 the first under its top. Set
-    /// so the dot's edges fall on whole pixels.
-    pub fn at(self: *const Lattice, ix: i32, iy: i32) [2]f32 {
-        const px = self.w / @as(f32, @floatFromInt(self.nx));
-        const py = self.h / @as(f32, @floatFromInt(self.ny));
-        const cx = self.x + (@as(f32, @floatFromInt(ix)) + 0.5) * px;
-        const cy = self.top - (@as(f32, @floatFromInt(iy)) + 0.5) * py;
-        const half = 0.5 * self.side;
-        return .{ @floor(cx - half + 0.5) + half, @floor(cy - half + 0.5) + half };
-    }
-
-    /// Where cell (ix, iy) would be at the unstretched pitch, counted
-    /// out from whichever edge of the window it is nearer: the place
-    /// that moves exactly as that edge does.
-    pub fn rigid(self: *const Lattice, ix: i32, iy: i32) [2]f32 {
-        const kx = @as(f32, @floatFromInt(fold(self.nx, ix))) + 0.5;
-        const ky = @as(f32, @floatFromInt(fold(self.ny, iy))) + 0.5;
-        return .{
-            if (ix <= @divFloor(self.nx - 1, 2)) self.x + kx * self.pitch else self.x + self.w - kx * self.pitch,
-            if (iy <= @divFloor(self.ny - 1, 2)) self.top - ky * self.pitch else self.top - self.h + ky * self.pitch,
-        };
-    }
-
-    /// How far the stretch to fit has put cell (ix, iy) from `rigid`.
-    pub fn give(self: *const Lattice, ix: i32, iy: i32) [2]f32 {
-        const a = self.at(ix, iy);
-        const b = self.rigid(ix, iy);
-        return .{ a[0] - b[0], a[1] - b[1] };
-    }
-};
-
-const Frame = struct {
-    address: u64 = 0,
-    lat: Lattice = .{},
-};
-
-const Cell = struct { ix: i16, iy: i16 };
-
-const Dot = struct {
-    /// Where it is on the screen: its cell's place and `off`.
-    pos: [2]f32,
-    /// How far it is from its cell, and how fast that is changing.
-    off: [2]f32 = .{ 0, 0 },
-    vel: [2]f32 = .{ 0, 0 },
-    /// What the dot follows, which itself eases onto the cell: how far
-    /// that is from the cell.
-    lead: [2]f32 = .{ 0, 0 },
-    /// The cell it is bound to, and the window that cell belongs to.
-    frame: u8,
-    cell: Cell,
-    /// Where it has been told to go next, once `wait` runs out.
-    next: Cell = .{ .ix = 0, .iy = 0 },
-    next_frame: u8 = 0,
-    pending: bool = false,
-    wait: f32 = 0,
-    /// Velocity it sets off with, across its way: the fanning out.
-    kick: [2]f32 = .{ 0, 0 },
-    /// On its cell and at rest.
-    landed: bool,
-    pace: u8 = 0,
-    /// 0 to 1: grown in, or shrinking away when `fading`.
-    scale: f32 = 1,
-    fading: bool = false,
-    /// Seconds before a new dot starts to grow or a spare one to shrink.
-    hold: f32 = 0,
-    /// Its tone, 1 at the frame and 0 at the fringe: the color it takes
-    /// and the band it listens to.
-    shade: f32,
-    gone: bool = false,
-};
-
-/// What the GPU is given for a dot.
-pub const Instance = extern struct {
-    x: f32,
-    y: f32,
-    scale: f32,
-    shade: f32,
-};
-
-const State = enum(u8) { off = 0, lit = 1, claimed = 2, landed = 3 };
-
-/// The dots and the windows they belong to. No GL.
-pub const Field = struct {
-    allocator: std.mem.Allocator,
-    rng: std.Random.DefaultPrng,
-
-    /// Nominal pitch of the lattice and a dot's side, whole px.
-    pitch: f32,
-    side: f32,
-    /// How many cells out the halo reaches.
-    reach: i32,
-    /// Tone by how many cells out a cell is each way, (reach + 1) square.
-    tone: []f32,
-    /// How fast the dots fly: 1 is about a second across the screen.
-    speed: f32,
-
-    dots: []Dot,
-    n: usize = 0,
-
-    frames: [n_frames]Frame = @splat(.{}),
-    cur: u8 = 0,
-    /// A window is focused and on the strip.
-    has_target: bool = false,
-
-    /// The current lattice's cells, `reach` beyond the window all round:
-    /// what is lit, and what already has its dot.
-    grid: []State = &.{},
-    gw: i32 = 0,
-    gh: i32 = 0,
-    lit: []Cell,
-    n_lit: usize = 0,
-
-    // Scratch for dealing the dots out.
-    spare: []u32,
-    free: []Cell,
-    keys_a: []u64,
-    keys_b: []u64,
-
-    /// Something is still moving, growing or waiting.
-    active: bool = false,
-
-    pub fn init(allocator: std.mem.Allocator, pitch: f32, side: f32, reach_px: f32, speed: f32, seed: u64) !Field {
-        const reach: i32 = @intFromFloat(std.math.clamp(@ceil(reach_px / pitch), 2.0, 96.0));
-        const n_tone: usize = @intCast(reach + 1);
-        const tone = try allocator.alloc(f32, n_tone * n_tone);
-        errdefer allocator.free(tone);
-        const span = @as(f32, @floatFromInt(reach));
-        for (0..n_tone) |gy| for (0..n_tone) |gx| {
-            // From the window's frame to the cell's middle, less the half
-            // cell that puts the first ring at no distance at all.
-            const dx = if (gx > 0) @as(f32, @floatFromInt(gx)) - 0.5 else 0.0;
-            const dy = if (gy > 0) @as(f32, @floatFromInt(gy)) - 0.5 else 0.0;
-            const d = @max(0.0, @sqrt(dx * dx + dy * dy) - 0.5) / span;
-            tone[gy * n_tone + gx] = if (gx == 0 and gy == 0 or d >= 1.0) 0.0 else std.math.pow(f32, 1.0 - d, tone_gamma);
-        };
-
-        const dots = try allocator.alloc(Dot, max_cells);
-        errdefer allocator.free(dots);
-        const lit = try allocator.alloc(Cell, max_cells);
-        errdefer allocator.free(lit);
-        const spare = try allocator.alloc(u32, max_cells);
-        errdefer allocator.free(spare);
-        const free = try allocator.alloc(Cell, max_cells);
-        errdefer allocator.free(free);
-        const keys_a = try allocator.alloc(u64, max_cells);
-        errdefer allocator.free(keys_a);
-        const keys_b = try allocator.alloc(u64, max_cells);
-        return .{
-            .allocator = allocator,
-            .rng = std.Random.DefaultPrng.init(seed),
-            .pitch = pitch,
-            .side = side,
-            .reach = reach,
-            .tone = tone,
-            .speed = speed,
-            .dots = dots,
-            .lit = lit,
-            .spare = spare,
-            .free = free,
-            .keys_a = keys_a,
-            .keys_b = keys_b,
-        };
-    }
-
-    pub fn deinit(self: *Field) void {
-        self.allocator.free(self.tone);
-        self.allocator.free(self.dots);
-        self.allocator.free(self.lit);
-        self.allocator.free(self.spare);
-        self.allocator.free(self.free);
-        self.allocator.free(self.keys_a);
-        self.allocator.free(self.keys_b);
-        if (self.grid.len > 0) self.allocator.free(self.grid);
-    }
-
-    /// The tone of cell (ix, iy) of a lattice: nothing under the window.
-    fn toneAt(self: *const Field, lat: *const Lattice, ix: i32, iy: i32) f32 {
-        const gx: i32 = if (ix < 0) -ix else if (ix >= lat.nx) ix - lat.nx + 1 else 0;
-        const gy: i32 = if (iy < 0) -iy else if (iy >= lat.ny) iy - lat.ny + 1 else 0;
-        if (gx > self.reach or gy > self.reach) return 0;
-        const n: usize = @intCast(self.reach + 1);
-        return self.tone[@as(usize, @intCast(gy)) * n + @as(usize, @intCast(gx))];
-    }
-
-    fn gridIndex(self: *const Field, cell: Cell) ?usize {
-        const gx = @as(i32, cell.ix) + self.reach;
-        const gy = @as(i32, cell.iy) + self.reach;
-        if (gx < 0 or gy < 0 or gx >= self.gw or gy >= self.gh) return null;
-        return @intCast(gy * self.gw + gx);
-    }
-
-    /// Work out which cells of the current lattice are lit.
-    fn light(self: *Field) !void {
-        const lat = &self.frames[self.cur].lat;
-        self.gw = lat.nx + 2 * self.reach;
-        self.gh = lat.ny + 2 * self.reach;
-        const need: usize = @intCast(self.gw * self.gh);
-        if (self.grid.len < need) {
-            if (self.grid.len > 0) self.allocator.free(self.grid);
-            self.grid = &.{};
-            self.grid = try self.allocator.alloc(State, need + need / 4);
-        }
-        @memset(self.grid[0..need], .off);
-        self.n_lit = 0;
-        var iy: i32 = -self.reach;
-        while (iy < lat.ny + self.reach) : (iy += 1) {
-            const inside_rows = iy >= 0 and iy < lat.ny;
-            var ix: i32 = -self.reach;
-            while (ix < lat.nx + self.reach) : (ix += 1) {
-                // Under the window: skip across it.
-                if (inside_rows and ix == 0) ix = lat.nx;
-                const t = self.toneAt(lat, ix, iy);
-                const level = bayer(Lattice.fold(lat.nx, ix), Lattice.fold(lat.ny, iy));
-                if (t * 64.0 <= @as(f32, @floatFromInt(level)) + 0.5) continue;
-                if (self.n_lit == max_cells) return;
-                const cell = Cell{ .ix = @intCast(ix), .iy = @intCast(iy) };
-                self.grid[self.gridIndex(cell).?] = .lit;
-                self.lit[self.n_lit] = cell;
-                self.n_lit += 1;
-            }
-        }
-    }
-
-    /// Deal the dots out over the cells that are lit now.
-    fn deal(self: *Field) void {
-        if (self.has_target) {
-            self.light() catch {
-                log.err("out of memory for the lattice", .{});
-                return;
-            };
-        } else {
-            self.n_lit = 0;
-            self.gw = 0;
-            self.gh = 0;
-        }
-        const r = self.rng.random();
-        const lat = &self.frames[self.cur].lat;
-
-        // A dot whose cell is still lit keeps it.
-        var n_spare: usize = 0;
-        for (self.dots[0..self.n], 0..) |*d, i| {
-            if (d.gone or d.fading) continue;
-            const frame = if (d.pending) d.next_frame else d.frame;
-            const cell = if (d.pending) d.next else d.cell;
-            const at_rest = d.landed and !d.pending;
-            if (frame == self.cur) if (self.gridIndex(cell)) |g| switch (self.grid[g]) {
-                .lit => {
-                    self.grid[g] = if (at_rest) .landed else .claimed;
-                    continue;
-                },
-                .claimed, .landed => if (at_rest) {
-                    // A second dot lying on the same cell.
-                    d.gone = true;
-                    continue;
-                },
-                .off => {},
-            };
-            self.spare[n_spare] = @intCast(i);
-            n_spare += 1;
-        }
-        var n_free: usize = 0;
-        for (self.lit[0..self.n_lit]) |cell| {
-            if (self.grid[self.gridIndex(cell).?] != .lit) continue;
-            self.free[n_free] = cell;
-            n_free += 1;
-        }
-        if (n_spare == 0 and n_free == 0) return;
-        self.active = true;
-
-        if (n_free == 0) {
-            // Nowhere to go: the spare dots shrink away where they are.
-            for (self.spare[0..n_spare]) |i| {
-                const d = &self.dots[i];
-                d.fading = true;
-                d.pending = false;
-                d.hold = 0.2 * r.float(f32);
-            }
-            return;
-        }
-        if (n_spare == 0) {
-            // Nothing to send: the dots grow where they stand. A whole
-            // halo blooms outward, the ring against the frame first; a
-            // few new cells in a halo that is already there just fill in.
-            const bloom = self.n == 0;
-            for (self.free[0..n_free]) |cell| {
-                if (self.n == self.dots.len) break;
-                const p = lat.at(cell.ix, cell.iy);
-                const shade = self.toneAt(lat, cell.ix, cell.iy);
-                self.dots[self.n] = .{
-                    .pos = p,
-                    .frame = self.cur,
-                    .cell = cell,
-                    .landed = true,
-                    .scale = 0,
-                    .hold = if (bloom) (1.0 - shade) * 0.45 + 0.08 * r.float(f32) else 0,
-                    .shade = shade,
-                };
-                self.n += 1;
-                self.grid[self.gridIndex(cell).?] = .landed;
-            }
-            return;
-        }
-
-        // Each lot in order round its own middle.
-        var mid_a: [2]f32 = .{ 0, 0 };
-        var lo_a: [2]f32 = .{ std.math.floatMax(f32), std.math.floatMax(f32) };
-        var hi_a: [2]f32 = .{ -std.math.floatMax(f32), -std.math.floatMax(f32) };
-        for (self.spare[0..n_spare]) |i| {
-            const p = self.dots[i].pos;
-            inline for (0..2) |k| {
-                mid_a[k] += p[k];
-                lo_a[k] = @min(lo_a[k], p[k]);
-                hi_a[k] = @max(hi_a[k], p[k]);
-            }
-        }
-        var mid_b: [2]f32 = .{ 0, 0 };
-        var lo_b = lo_a;
-        var hi_b = hi_a;
-        lo_b = .{ std.math.floatMax(f32), std.math.floatMax(f32) };
-        hi_b = .{ -std.math.floatMax(f32), -std.math.floatMax(f32) };
-        for (self.free[0..n_free]) |cell| {
-            const p = lat.at(cell.ix, cell.iy);
-            inline for (0..2) |k| {
-                mid_b[k] += p[k];
-                lo_b[k] = @min(lo_b[k], p[k]);
-                hi_b[k] = @max(hi_b[k], p[k]);
-            }
-        }
-        inline for (0..2) |k| {
-            mid_a[k] /= @floatFromInt(n_spare);
-            mid_b[k] /= @floatFromInt(n_free);
-        }
-        const ext_a = [2]f32{ @max(1.0, 0.5 * (hi_a[0] - lo_a[0])), @max(1.0, 0.5 * (hi_a[1] - lo_a[1])) };
-        const ext_b = [2]f32{ @max(1.0, 0.5 * (hi_b[0] - lo_b[0])), @max(1.0, 0.5 * (hi_b[1] - lo_b[1])) };
-        for (self.spare[0..n_spare], 0..) |i, k| {
-            self.keys_a[k] = orderKey(self.dots[i].pos, mid_a, ext_a, k);
-        }
-        for (self.free[0..n_free], 0..) |cell, k| {
-            self.keys_b[k] = orderKey(lat.at(cell.ix, cell.iy), mid_b, ext_b, k);
-        }
-        std.sort.pdq(u64, self.keys_a[0..n_spare], {}, std.sort.asc(u64));
-        std.sort.pdq(u64, self.keys_b[0..n_free], {}, std.sort.asc(u64));
-
-        // Which way the lot is going, for the order they leave in and the
-        // side each fans out to.
-        var way = [2]f32{ mid_b[0] - mid_a[0], mid_b[1] - mid_a[1] };
-        const way_len = @sqrt(way[0] * way[0] + way[1] * way[1]);
-        way = if (way_len > 1.0) .{ way[0] / way_len, way[1] / way_len } else .{ 1, 0 };
-        const along_ext = @abs(way[0]) * ext_a[0] + @abs(way[1]) * ext_a[1];
-        const across_ext = @abs(way[1]) * ext_a[0] + @abs(way[0]) * ext_a[1];
-
-        const m = @max(n_spare, n_free);
-        var last: usize = std.math.maxInt(usize);
-        for (0..m) |k| {
-            const a = k * n_spare / m;
-            const b = k * n_free / m;
-            var i: usize = self.spare[@intCast(self.keys_a[a] & 0xffff_ffff)];
-            if (a == last) {
-                // More cells than dots: this dot splits.
-                if (self.n == self.dots.len) continue;
-                self.dots[self.n] = self.dots[i];
-                i = self.n;
-                self.n += 1;
-            }
-            last = a;
-            const cell = self.free[@intCast(self.keys_b[b] & 0xffff_ffff)];
-            const d = &self.dots[i];
-            const to = lat.at(cell.ix, cell.iy);
-            const go = [2]f32{ to[0] - d.pos[0], to[1] - d.pos[1] };
-            const far = @sqrt(go[0] * go[0] + go[1] * go[1]);
-            // A hop of a few cells is made at once and straight.
-            const journey = smoothstep(5.0 * self.pitch, 60.0 * self.pitch, far);
-            const rel = [2]f32{ d.pos[0] - mid_a[0], d.pos[1] - mid_a[1] };
-            const along = (rel[0] * way[0] + rel[1] * way[1]) / along_ext;
-            const across = (rel[1] * way[0] - rel[0] * way[1]) / across_ext;
-
-            const flying = !d.landed and !d.pending;
-            if (!d.pending) {
-                d.pace = r.uintLessThan(u8, n_paces);
-                d.wait = if (flying) 0 else @min(max_wait, journey * (0.16 * (1.0 - along) + 0.12 * r.float(f32)) / self.speed);
-                const omega = paceOmega(d.pace, self.speed);
-                const bow = journey * far * omega * std.math.e * (0.10 * across + 0.05 * (r.float(f32) - 0.5));
-                d.kick = if (flying or far < 1.0) .{ 0, 0 } else .{ -go[1] / far * bow, go[0] / far * bow };
-            }
-            d.pending = true;
-            d.next = cell;
-            d.next_frame = self.cur;
-            self.grid[self.gridIndex(cell).?] = .claimed;
-        }
-    }
-
-    /// Advance by `dt`. `windows` is the strip; `focused` the address of
-    /// the focused window, wherever it is.
-    pub fn step(self: *Field, dt_in: f32, windows: []const WindowRect, focused: u64) void {
-        const dt = std.math.clamp(dt_in, 0.0, 0.05);
-
-        // Every remembered window that is still about, where it is now.
-        var target: ?WindowRect = null;
-        for (windows) |win| {
-            if (win.address == 0 or win.w < 1.0 or win.h < 1.0) continue;
-            if (win.address == focused) target = win;
-            for (&self.frames, 0..) |*f, i| {
-                if (f.address != win.address) continue;
-                if (i == self.cur and self.has_target) continue;
-                f.lat.place(win);
-            }
-        }
-
-        if (target) |win| {
-            const f = &self.frames[self.cur];
-            if (!self.has_target or f.address != win.address) {
-                self.cur = (self.cur + 1) % n_frames;
-                const nf = &self.frames[self.cur];
-                nf.* = .{ .address = win.address, .lat = .{ .side = self.side, .pitch = self.pitch } };
-                nf.lat.place(win);
-                nf.lat.nx = Lattice.count(nf.lat.w, self.pitch);
-                nf.lat.ny = Lattice.count(nf.lat.h, self.pitch);
-                self.has_target = true;
-                self.deal();
-            } else {
-                const before = f.lat;
-                f.lat.place(win);
-                f.lat.nx = Lattice.count(f.lat.w, self.pitch);
-                f.lat.ny = Lattice.count(f.lat.h, self.pitch);
-                const ticked = f.lat.nx != before.nx or f.lat.ny != before.ny;
-                if (before.w != f.lat.w or before.h != f.lat.h) {
-                    // Resized. Each dot rides with the edge of the
-                    // window it is nearer, exactly; what the spring is
-                    // given is only the little its cell has moved from
-                    // there, as the lattice is stretched to fit and, when
-                    // it gains or loses columns or rows in its middle,
-                    // let go again. That is never more than a cell, so
-                    // however fast the window is resized no dot is left
-                    // behind.
-                    for (self.dots[0..self.n]) |*d| {
-                        if (ticked and d.pending and d.next_frame == self.cur) d.next = renumbered(d.next, &before, &f.lat);
-                        if (d.frame != self.cur) continue;
-                        const was = before.give(d.cell.ix, d.cell.iy);
-                        const half = [2]bool{ d.cell.ix <= @divFloor(before.nx - 1, 2), d.cell.iy <= @divFloor(before.ny - 1, 2) };
-                        if (ticked) d.cell = renumbered(d.cell, &before, &f.lat);
-                        const now = f.lat.give(d.cell.ix, d.cell.iy);
-                        // A cell of the middle that has changed halves
-                        // has no edge it kept to.
-                        const kept = [2]bool{
-                            half[0] == (d.cell.ix <= @divFloor(f.lat.nx - 1, 2)),
-                            half[1] == (d.cell.iy <= @divFloor(f.lat.ny - 1, 2)),
-                        };
-                        const shift = [2]f32{
-                            if (kept[0]) was[0] - now[0] else 0,
-                            if (kept[1]) was[1] - now[1] else 0,
-                        };
-                        if (!d.landed) {
-                            inline for (0..2) |k| {
-                                d.off[k] += shift[k];
-                                d.lead[k] += shift[k];
-                            }
-                        } else if (@abs(shift[0]) > 0.05 or @abs(shift[1]) > 0.05) {
-                            d.landed = false;
-                            d.off = shift;
-                            d.lead = shift;
-                            d.vel = .{ 0, 0 };
-                            // Its cell is spoken for but no longer has
-                            // a dot lying on it (a deal works this out
-                            // afresh).
-                            if (!ticked) if (self.gridIndex(d.cell)) |g| {
-                                self.grid[g] = .claimed;
-                            };
-                        }
-                    }
-                    if (ticked) self.deal();
-                    self.active = true;
-                } else if (!std.meta.eql(before, f.lat)) {
-                    self.active = true;
-                }
-            }
-        } else if (self.has_target) {
-            self.has_target = false;
-            self.deal();
-        }
-
-        if (!self.active) return;
-
-        var ease: [n_paces][2]f32 = undefined;
-        for (&ease, 0..) |*e, p| {
-            const omega = paceOmega(@intCast(p), self.speed);
-            e.* = .{ @exp(-omega * dt), 1.0 - @exp(-1.3 * omega * dt) };
-        }
-
-        var busy = false;
-        var i: usize = 0;
-        while (i < self.n) {
-            const d = &self.dots[i];
-            if (!d.gone) self.stepDot(d, dt, &ease);
-            if (d.gone) {
-                self.n -= 1;
-                self.dots[i] = self.dots[self.n];
-                continue;
-            }
-            if (!d.landed or d.pending or d.fading or d.scale < 1.0) busy = true;
-            i += 1;
-        }
-        self.active = busy;
-    }
-
-    fn stepDot(self: *Field, d: *Dot, dt: f32, ease: *const [n_paces][2]f32) void {
-        var lat = &self.frames[d.frame].lat;
-        var to = lat.at(d.cell.ix, d.cell.iy);
-        if (d.pending) {
-            d.wait -= dt;
-            if (d.wait <= 0) {
-                // Off: from where it is now, toward the new cell.
-                const here = if (d.landed) to else [2]f32{ to[0] + d.off[0], to[1] + d.off[1] };
-                d.pending = false;
-                d.frame = d.next_frame;
-                d.cell = d.next;
-                lat = &self.frames[d.frame].lat;
-                to = lat.at(d.cell.ix, d.cell.iy);
-                d.off = .{ here[0] - to[0], here[1] - to[1] };
-                d.lead = d.off;
-                d.vel[0] += d.kick[0];
-                d.vel[1] += d.kick[1];
-                d.landed = false;
-            }
-        }
-
-        if (d.landed) {
-            d.pos = to;
-        } else {
-            const e = ease[d.pace];
-            const omega = paceOmega(d.pace, self.speed);
-            inline for (0..2) |k| {
-                d.lead[k] -= d.lead[k] * e[1];
-                // The spring toward the leader, over the whole frame at
-                // once.
-                const x = d.off[k] - d.lead[k];
-                const pull = d.vel[k] + omega * x;
-                d.off[k] = d.lead[k] + (x + pull * dt) * e[0];
-                d.vel[k] = (d.vel[k] - omega * pull * dt) * e[0];
-                d.pos[k] = to[k] + d.off[k];
-            }
-            d.shade += (self.toneAt(lat, d.cell.ix, d.cell.iy) - d.shade) * e[1];
-            if (d.off[0] * d.off[0] + d.off[1] * d.off[1] < 0.16 and
-                d.lead[0] * d.lead[0] + d.lead[1] * d.lead[1] < 0.16 and
-                d.vel[0] * d.vel[0] + d.vel[1] * d.vel[1] < 100.0)
-            {
-                d.landed = true;
-                d.pos = to;
-                d.off = .{ 0, 0 };
-                d.lead = .{ 0, 0 };
-                d.vel = .{ 0, 0 };
-                d.shade = self.toneAt(lat, d.cell.ix, d.cell.iy);
-                if (d.frame == self.cur and self.has_target and !d.fading) if (self.gridIndex(d.cell)) |g| {
-                    // Landing where a dot already lies, it is one too
-                    // many.
-                    if (self.grid[g] == .landed) d.gone = true else self.grid[g] = .landed;
-                };
-            }
-        }
-
-        if (d.hold > 0) {
-            d.hold -= dt;
-        } else if (d.fading) {
-            d.scale -= dt / grow_secs;
-            if (d.scale <= 0) d.gone = true;
-        } else if (d.scale < 1.0) {
-            d.scale = @min(1.0, d.scale + dt / grow_secs);
-        }
-    }
-
-    /// Fill `out` with the dots as they stand. Returns how many.
-    pub fn instances(self: *const Field, out: []Instance) usize {
-        var n: usize = 0;
-        for (self.dots[0..self.n]) |d| {
-            if (n == out.len) break;
-            if (d.gone or d.scale <= 0) continue;
-            // Eased, so a dot neither pops in nor snaps out.
-            const s = d.scale * d.scale * (3.0 - 2.0 * d.scale);
-            out[n] = .{ .x = d.pos[0], .y = d.pos[1], .scale = s, .shade = d.shade };
-            n += 1;
-        }
-        return n;
-    }
-};
-
-fn renumbered(cell: Cell, from: *const Lattice, to: *const Lattice) Cell {
-    return .{
-        .ix = @intCast(Lattice.renumber(from.nx, to.nx, cell.ix)),
-        .iy = @intCast(Lattice.renumber(from.ny, to.ny, cell.iy)),
-    };
-}
-
-/// How stiff a dot's spring is: the classes spread over a range, so a
-/// flight of dots strings out.
-fn paceOmega(pace: u8, speed: f32) f32 {
-    return speed * (6.5 + 5.5 * @as(f32, @floatFromInt(pace)) / @as(f32, n_paces - 1));
+    return out;
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) f32 {
@@ -750,373 +122,377 @@ fn smoothstep(a: f32, b: f32, x: f32) f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
-/// Where `p` comes in the order round `mid`: by direction first, in 96
-/// sectors, then by how far out, with `index` carried in the low half.
-/// Directions and distances are taken in a frame that makes the lot
-/// square, so a wide window's corners fall where a tall one's do.
-fn orderKey(p: [2]f32, mid: [2]f32, ext: [2]f32, index: usize) u64 {
-    const dx = (p[0] - mid[0]) / ext[0];
-    const dy = (p[1] - mid[1]) / ext[1];
-    const turn = std.math.atan2(dy, dx) / (2.0 * std.math.pi) + 0.5;
-    const sector: u64 = @intFromFloat(std.math.clamp(turn * 96.0, 0.0, 95.0));
-    const out: u64 = @intFromFloat(std.math.clamp(@max(@abs(dx), @abs(dy)) * 2048.0, 0.0, 4095.0));
-    return (sector << 44) | (out << 32) | @as(u64, @intCast(index));
+const Layer = struct {
+    /// How far its rectangle is from the focused window's, each of x, y,
+    /// width and height, and how fast that is changing.
+    off: Rect = @splat(0),
+    vel: Rect = @splat(0),
+    /// What it follows, which itself eases onto the window: how far that
+    /// is from the window.
+    lead: Rect = @splat(0),
+    /// On the focused window and at rest.
+    landed: bool = true,
+    /// Told to go, and still with the window it was on.
+    waiting: bool = false,
+    wait: f32 = 0,
+    home: Rect = @splat(0),
+    home_addr: u64 = 0,
+    /// How stiff its spring is, and the velocity it is thrown with as it
+    /// sets off, in place and in size: its arc. `fuel` is how many
+    /// seconds of that throw it has yet to be given.
+    omega: f32 = 8,
+    kick: Rect = @splat(0),
+    fuel: f32 = 0,
+    /// Shaken loose by its window moving, not flying to it: how far
+    /// short of fully damped its spring is (1 = fully), and the way it
+    /// is thrown for every pixel the window goes.
+    loose: bool = false,
+    damping: f32 = 1,
+    throw: [2]f32 = .{ 0, 0 },
+};
+
+/// A weight `x` from where a spring of stiffness `omega` and damping
+/// ratio `damping` draws it, moving at `v`: where it is and how fast
+/// `dt` later, exactly.
+pub fn spring(x: f32, v: f32, omega: f32, damping: f32, dt: f32) [2]f32 {
+    if (damping >= 0.999) {
+        const e = @exp(-omega * dt);
+        const pull = v + omega * x;
+        return .{ (x + pull * dt) * e, (v - omega * pull * dt) * e };
+    }
+    const decay = damping * omega;
+    const ring = omega * @sqrt(1.0 - damping * damping);
+    const e = @exp(-decay * dt);
+    const co = @cos(ring * dt);
+    const si = @sin(ring * dt);
+    const b = (v + decay * x) / ring;
+    const at = e * (x * co + b * si);
+    return .{ at, -decay * at + e * ring * (b * co - x * si) };
 }
 
-const dot_vert: [*:0]const u8 =
-    \\#version 300 es
-    \\layout(location = 0) in vec2 aCorner;
-    \\layout(location = 1) in vec4 aDot;     // middle px, scale, shade
-    \\uniform vec2 uRes;
-    \\uniform vec2 uSize;                    // a dot's side px, the pitch px
-    \\uniform float uBands[6];               // bass to top, 0 in silence
-    \\uniform vec3 uCursor;                  // where px, how far it reaches px
-    \\uniform vec4 uWins[32];                // every window: corner px, size px
-    \\uniform int uWinCount;
-    \\out vec2 vP;
-    \\flat out float vHalf;
-    \\flat out float vShade;
-    \\void main() {
-    \\    // The ring against the frame hears the bass, the fringe the top.
-    \\    float f = clamp(1.0 - aDot.w, 0.0, 1.0) * 5.0;
-    \\    int i = min(int(f), 4);
-    \\    float heard = mix(uBands[i], uBands[i + 1], f - float(i));
-    \\    vec2 away = (aDot.xy - uCursor.xy) / max(uCursor.z, 1.0);
-    \\    float near = exp(-dot(away, away));
-    \\    float swell = clamp(max(heard, near), 0.0, 1.0);
-    \\    // Whole or not at all: nothing where a window's edge would cut
-    \\    // the dot in two.
-    \\    float whole = 1.0;
-    \\    float h = 0.5 * uSize.x;
-    \\    for (int k = 0; k < uWinCount; k++) {
-    \\        vec2 q = abs(aDot.xy - uWins[k].xy - 0.5 * uWins[k].zw) - 0.5 * uWins[k].zw;
-    \\        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
-    \\        whole = min(whole, clamp((abs(d) - h + 1.5) / 1.5, 0.0, 1.0));
-    \\    }
-    \\    vHalf = 0.5 * mix(uSize.x, uSize.y, swell) * aDot.z * whole;
-    \\    vShade = aDot.w;
-    \\    vP = aCorner * (vHalf + 1.0);
-    \\    gl_Position = vec4((aDot.xy + vP) / uRes * 2.0 - 1.0, 0.0, 1.0);
-    \\}
-;
+/// The layers' rectangles. No GL.
+pub const Flight = struct {
+    rng: std.Random.DefaultPrng,
+    pitch: f32,
+    /// How fast the layers fly: 1 is about a second across the screen.
+    speed: f32,
+    /// How far a moved or resized window shakes its halo loose (0 = not
+    /// at all).
+    chaos: f32,
 
-// A flat square with a pixel of antialiasing, its corners rounded by
-// uRound of the way to a disc.
-const dot_frag: [*:0]const u8 =
-    \\#version 300 es
-    \\precision highp float;
-    \\in vec2 vP;
-    \\flat in float vHalf;
-    \\flat in float vShade;
-    \\uniform vec3 uNear;
-    \\uniform vec3 uFar;
-    \\uniform float uRound;
-    \\out vec4 fragColor;
-    \\void main() {
-    \\    float r = uRound * vHalf;
-    \\    vec2 q = abs(vP) - (vHalf - r);
-    \\    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-    \\    float a = clamp(0.5 - d, 0.0, 1.0);
-    \\    fragColor = vec4(mix(uFar, uNear, vShade) * a, a);
-    \\}
-;
+    layer: [layers]Layer = @splat(.{}),
+    /// The focused window's rectangle, on whole pixels, or where it last
+    /// was.
+    target: Rect = .{ 0, 0, 1, 1 },
+    target_addr: u64 = 0,
+    /// A window is focused and on the strip.
+    has_target: bool = false,
+    /// The tone's strength, 0 with nothing focused.
+    gain: f32 = 0,
+
+    pub fn init(pitch: f32, speed: f32, chaos: f32, seed: u64) Flight {
+        return .{ .rng = std.Random.DefaultPrng.init(seed), .pitch = pitch, .speed = speed, .chaos = chaos };
+    }
+
+    fn snapped(win: WindowRect) Rect {
+        const x = @round(win.x);
+        const y = @round(win.y);
+        return .{ x, y, @max(1.0, @round(win.x + win.w) - x), @max(1.0, @round(win.y + win.h) - y) };
+    }
+
+    /// Advance by `dt`. `windows` is the strip; `focused` the address of
+    /// the focused window, wherever it is.
+    pub fn step(self: *Flight, dt_in: f32, windows: []const WindowRect, focused: u64) void {
+        const dt = std.math.clamp(dt_in, 0.0, 0.05);
+
+        var found: ?WindowRect = null;
+        for (windows) |win| {
+            if (win.address == 0 or win.w < 1.0 or win.h < 1.0) continue;
+            if (win.address == focused) found = win;
+            // A layer yet to leave stays with its window.
+            for (&self.layer) |*l| {
+                if (l.waiting and l.home_addr == win.address) l.home = snapped(win);
+            }
+        }
+
+        if (found) |win| {
+            const to = snapped(win);
+            if (!self.has_target or self.target_addr != win.address) {
+                if (self.gain <= 0) {
+                    // Nothing on the screen to fly from: the halo comes
+                    // up where it is wanted.
+                    self.layer = @splat(.{});
+                } else {
+                    self.send(to);
+                }
+                self.target_addr = win.address;
+                self.has_target = true;
+            } else if (self.chaos > 0 and !std.meta.eql(to, self.target)) {
+                self.shake(to);
+            }
+            self.target = to;
+        } else {
+            self.has_target = false;
+        }
+
+        const want: f32 = if (self.has_target) 1.0 else 0.0;
+        self.gain = std.math.clamp(self.gain + std.math.sign(want - self.gain) * dt / fade_secs, 0.0, 1.0);
+
+        for (&self.layer) |*l| {
+            if (l.waiting) {
+                l.wait -= dt;
+                if (l.wait > 0) continue;
+                // Off: from where it stands, toward the window.
+                l.waiting = false;
+                l.landed = false;
+                inline for (0..4) |k| l.off[k] = l.home[k] - self.target[k];
+                l.lead = l.off;
+                l.vel = @splat(0);
+                l.fuel = throw_secs;
+            }
+            if (l.landed) continue;
+            const follow = 1.0 - @exp(-1.3 * l.omega * dt);
+            // Its throw, a frame's share of it at a time: the same in
+            // all however the frames fall.
+            const share = @max(0.0, @min(dt, l.fuel)) / throw_secs;
+            l.fuel -= dt;
+            var near = l.fuel <= 0;
+            inline for (0..4) |k| {
+                l.vel[k] += l.kick[k] * share;
+                l.lead[k] -= l.lead[k] * follow;
+                // The spring toward the leader, over the whole frame at
+                // once.
+                const now = spring(l.off[k] - l.lead[k], l.vel[k], l.omega, l.damping, dt);
+                l.off[k] = l.lead[k] + now[0];
+                l.vel[k] = now[1];
+                if (@abs(l.off[k]) > 0.4 or @abs(l.lead[k]) > 0.4 or @abs(l.vel[k]) > 10.0) near = false;
+            }
+            if (near) l.* = .{};
+        }
+    }
+
+    /// The focused window has moved or been resized, to `to`: the layers
+    /// at rest on it are shaken loose.
+    fn shake(self: *Flight, to: Rect) void {
+        const r = self.rng.random();
+        const from = self.target;
+        const held = @min(1.0, self.chaos);
+        // How far the window went: its middle, and half of what its
+        // size changed by.
+        const went = @abs(to[0] + 0.5 * to[2] - from[0] - 0.5 * from[2]) + @abs(to[1] + 0.5 * to[3] - from[1] - 0.5 * from[3]) +
+            0.5 * (@abs(to[2] - from[2]) + @abs(to[3] - from[3]));
+        for (&self.layer) |*l| {
+            if (l.waiting) continue; // on another window still
+            if (!l.landed and !l.loose) continue; // flying here: carried with the window
+            if (l.landed) {
+                const turn = 2.0 * std.math.pi * r.float(f32);
+                const far = 0.15 + 0.6 * r.float(f32);
+                l.* = .{
+                    .landed = false,
+                    .loose = true,
+                    .omega = 9.0 + 19.0 * r.float(f32),
+                    .damping = 0.28 + 0.5 * r.float(f32),
+                    .throw = .{ far * @cos(turn), far * @sin(turn) },
+                };
+            }
+            // Left where it was, in place and in size, and thrown its own
+            // way.
+            inline for (0..4) |k| l.off[k] += (from[k] - to[k]) * held;
+            l.vel[0] += l.throw[0] * went * l.omega * self.chaos;
+            l.vel[1] += l.throw[1] * went * l.omega * self.chaos;
+        }
+    }
+
+    /// Focus has moved to the window at `to`: every layer is told to go.
+    fn send(self: *Flight, to: Rect) void {
+        const r = self.rng.random();
+        const from = self.target;
+        const go = [2]f32{
+            (to[0] + 0.5 * to[2]) - (from[0] + 0.5 * from[2]),
+            (to[1] + 0.5 * to[3]) - (from[1] + 0.5 * from[3]),
+        };
+        const far = @sqrt(go[0] * go[0] + go[1] * go[1]);
+        // A hop of a few cells is made at once and straight.
+        const journey = smoothstep(5.0 * self.pitch, 60.0 * self.pitch, far);
+        for (&self.layer) |*l| {
+            if (l.waiting) continue; // still where it was; it will go from there
+            if (!l.landed) {
+                // In flight: the same place on the screen, seen from the
+                // new window, and no pause.
+                inline for (0..4) |k| {
+                    l.off[k] += from[k] - to[k];
+                    l.lead[k] += from[k] - to[k];
+                }
+                continue;
+            }
+            const wild = @min(1.0, self.chaos);
+            // The wilder, the wider the spread of paces.
+            const omega = self.speed * (6.5 - 1.5 * wild + (5.5 + 5.5 * wild) * r.float(f32));
+            // A throw that carries a layer off its line before the spring
+            // has it back: a share of the journey sideways, a share along
+            // it, and a burst any way at all. The same throw whatever the
+            // layer's pace, so the slow ones swing wide and the quick
+            // ones are hardly turned, and none is thrown faster than it
+            // flies.
+            const carry = journey * self.speed * 6.5 * std.math.e;
+            const bow = carry * (0.28 + 0.32 * wild) * (r.float(f32) - 0.5);
+            const along = carry * 0.3 * wild * (r.float(f32) - 0.5);
+            const turn = 2.0 * std.math.pi * r.float(f32);
+            const burst = @max(journey, 0.3) * self.speed * 6.5 * std.math.e * self.pitch * (6.0 + 30.0 * r.float(f32)) * self.chaos;
+            const swell = @max(journey, 0.3) * omega * self.pitch * 40.0 * self.chaos;
+            l.* = .{
+                .landed = true,
+                .waiting = true,
+                .wait = @min(max_wait, journey * (0.26 + 0.1 * wild) * r.float(f32) / self.speed),
+                .home = from,
+                .home_addr = self.target_addr,
+                .omega = omega,
+                // Loose enough to overshoot, but never so loose that it
+                // is still wobbling two seconds on.
+                .damping = @max(1.0 - wild * (0.08 + 0.3 * r.float(f32)), @min(1.0, 5.0 * self.speed / omega)),
+                .kick = .{
+                    -go[1] * bow + go[0] * along + burst * @cos(turn),
+                    go[0] * bow + go[1] * along + burst * @sin(turn),
+                    swell * (r.float(f32) - 0.5),
+                    swell * (r.float(f32) - 0.5),
+                },
+            };
+        }
+    }
+
+    /// Layer `k`'s rectangle as it is printed: one in flight is set on
+    /// the focused window's lattice.
+    pub fn printed(self: *const Flight, k: usize) Printed {
+        const l = &self.layer[k];
+        const r = self.rect(k);
+        if (l.waiting or l.landed) return .{ .rect = r, .n = .{ count(r[2], self.pitch), count(r[3], self.pitch) } };
+        return registered(self.target, r, self.pitch);
+    }
+
+    /// Layer `k`'s rectangle as it stands.
+    pub fn rect(self: *const Flight, k: usize) Rect {
+        const l = &self.layer[k];
+        if (l.waiting) return l.home;
+        if (l.landed) return self.target;
+        return .{
+            self.target[0] + l.off[0],
+            self.target[1] + l.off[1],
+            @max(1.0, self.target[2] + l.off[2]),
+            @max(1.0, self.target[3] + l.off[3]),
+        };
+    }
+
+    /// Every layer is on the focused window: the halo is one filter.
+    pub fn solo(self: *const Flight) bool {
+        for (self.layer) |l| if (l.waiting or !l.landed) return false;
+        return true;
+    }
+};
 
 pub const Context = struct {
     allocator: std.mem.Allocator,
     music: spectral.Analyzer,
-    field: Field,
+    flight: Flight,
 
-    width: f32,
-    height: f32,
     pitch: f32,
     side: f32,
     round: f32,
+    reach: f32,
     /// Palette slots of the color against the frame and at the fringe
     /// (-1 = the foreground).
-    from: i32,
-    to: i32,
-    near: [3]f32 = .{ 0.73, 0.62, 0.74 },
-    far: [3]f32 = .{ 0.43, 0.58, 0.70 },
+    from: f32,
+    to: f32,
 
-    /// What the dots hear, bass to top, and what they heard when the
-    /// layer was last drawn.
-    heard: [6]f32 = @splat(0),
-    drawn_heard: [6]f32 = @splat(0),
-    cursor: [2]f32 = .{ -1e5, -1e5 },
-    drawn_cursor: [2]f32 = .{ -1e5, -1e5 },
-    /// Every window on the strip, and those the layer was drawn with.
-    wins: [max_windows][4]f32 = @splat(.{ 0, 0, 0, 0 }),
-    win_n: usize = 0,
-    drawn_wins: [max_windows][4]f32 = @splat(.{ 0, 0, 0, 0 }),
-    drawn_win_n: usize = 0,
-    drawn_ink: [6]f32 = @splat(-1),
-
-    inst: []Instance,
-    inst_n: usize = 0,
-    inst_dirty: bool = true,
-    /// The layer needs drawing again.
-    stale: bool = true,
-
-    // GL, created on the first upload.
-    gl_ready: bool = false,
-    gl_failed: bool = false,
-    prog: c.GLuint = 0,
-    vao: c.GLuint = 0,
-    quad_vbo: c.GLuint = 0,
-    inst_vbo: c.GLuint = 0,
-    tex: c.GLuint = 0,
-    fbo: c.GLuint = 0,
-    du: Uniforms(.{
-        .res = "uRes",
-        .size = "uSize",
-        .bands = "uBands[0]",
-        .cursor = "uCursor",
-        .wins = "uWins[0]",
-        .win_count = "uWinCount",
-        .near = "uNear",
-        .far = "uFar",
-        .round = "uRound",
+    u: Uniforms(.{
+        .rects = "iDitherRects[0]",
+        .counts = "iDitherCounts[0]",
+        .n = "iDitherLayers",
+        .box = "iDitherBox",
+        .look = "iDitherLook",
+        .ink = "iDitherInk",
+        .bands = "iDitherBands[0]",
     }) = .{},
 
-    mu: Uniforms(.{ .layer = "iDither" }) = .{},
-
     pub fn init(allocator: std.mem.Allocator, width: f32, height: f32, params: config_mod.EffectParams) !Context {
-        const w = @max(width, 64.0);
+        _ = width;
         const h = @max(height, 64.0);
         var music = try spectral.Analyzer.init(allocator, params);
         errdefer music.deinit(allocator);
 
-        // A cell is a 270th of the screen's height: 8 px on a 4K screen.
-        const size = std.math.clamp(params.getFloat("size", 1.0), 0.5, 4.0);
-        const pitch = @max(3.0, @round(h / 270.0 * size));
-        // The dot's side is whole and as odd or even as the pitch, so
-        // the gaps either side of it are equal.
-        const fill = std.math.clamp(params.getFloat("dot", 0.7), 0.2, 1.0);
-        var side = @round(pitch * fill);
-        if (@mod(side, 2.0) != @mod(pitch, 2.0)) side -= 1.0;
-        side = std.math.clamp(side, 1.0, pitch);
-        const reach = 0.1 * h * std.math.clamp(params.getFloat("reach", 1.0), 0.1, 4.0);
-
-        var field = try Field.init(allocator, pitch, side, reach, std.math.clamp(params.getFloat("speed", 1.0), 0.3, 4.0), 0xd17e);
-        errdefer field.deinit();
-        const inst = try allocator.alloc(Instance, max_cells);
-
+        // A cell is a 430th of the screen's height: 5 px on a 4K screen,
+        // and the dot in it 3.
+        const size = std.math.clamp(params.getFloat("size", 1.0), 0.5, 6.0);
+        const pitch = @max(3.0, @round(h / 430.0 * size));
+        // A whole number of pixels, and at least one clear either side.
+        const fill = std.math.clamp(params.getFloat("dot", 0.6), 0.2, 1.0);
+        const side = std.math.clamp(@round(pitch * fill), 1.0, pitch - 2.0);
         return .{
             .allocator = allocator,
             .music = music,
-            .field = field,
-            .width = w,
-            .height = h,
+            .flight = Flight.init(
+                pitch,
+                std.math.clamp(params.getFloat("speed", 1.0), 0.3, 4.0),
+                std.math.clamp(params.getFloat("chaos", 1.0), 0.0, 3.0),
+                0xd17e,
+            ),
             .pitch = pitch,
             .side = side,
             .round = std.math.clamp(params.getFloat("round", 0.0), 0.0, 1.0),
-            .from = @intCast(std.math.clamp(params.getInt("from", 5), -1, 15)),
-            .to = @intCast(std.math.clamp(params.getInt("to", 4), -1, 15)),
-            .inst = inst,
+            // A fortieth of the screen's height: some ten cells.
+            .reach = 0.025 * h * std.math.clamp(params.getFloat("reach", 1.0), 0.2, 16.0),
+            .from = @floatFromInt(std.math.clamp(params.getInt("from", 5), -1, 15)),
+            .to = @floatFromInt(std.math.clamp(params.getInt("to", 4), -1, 15)),
         };
     }
 
     pub fn update(self: *Context, state: effects.FrameState) void {
         const dt = std.math.clamp(state.dt, 0.0, 0.05);
         _ = self.music.update(dt);
-        self.heard = self.music.bands.smooth;
-        self.cursor = state.cursor;
-        self.win_n = 0;
-        self.wins = @splat(.{ 0, 0, 0, 0 });
-        for (state.windows) |win| {
-            if (self.win_n == max_windows) break;
-            if (win.w < 1.0 or win.h < 1.0) continue;
-            self.wins[self.win_n] = .{ win.x, win.y, win.w, win.h };
-            self.win_n += 1;
-        }
-
-        const was_active = self.field.active;
-        self.field.step(dt, state.windows, state.focused_address);
-        if (was_active or self.field.active) {
-            self.inst_n = self.field.instances(self.inst);
-            self.inst_dirty = true;
-        }
-
-        if (state.palette) |p| {
-            inline for (.{ self.from, self.to }, .{ &self.near, &self.far }) |slot, ink| {
-                const col = if (slot >= 0 and slot < p.color_count) p.colors[@intCast(slot)] else p.foreground;
-                ink.* = .{ col.r, col.g, col.b };
-            }
-        }
-    }
-
-    fn ensureGl(self: *Context) bool {
-        if (self.gl_ready) return true;
-        if (self.gl_failed) return false;
-        self.gl_failed = true;
-
-        self.prog = geometry.compileProgram(dot_vert, dot_frag);
-        if (self.prog == 0) return false;
-
-        const corners = [_]f32{ -1, -1, 1, -1, -1, 1, 1, 1 };
-        c.glGenVertexArrays(1, &self.vao);
-        c.glBindVertexArray(self.vao);
-        c.glGenBuffers(1, &self.quad_vbo);
-        c.glBindBuffer(c.GL_ARRAY_BUFFER, self.quad_vbo);
-        c.glBufferData(c.GL_ARRAY_BUFFER, @sizeOf(@TypeOf(corners)), &corners, c.GL_STATIC_DRAW);
-        c.glEnableVertexAttribArray(0);
-        c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 0, null);
-
-        c.glGenBuffers(1, &self.inst_vbo);
-        c.glBindBuffer(c.GL_ARRAY_BUFFER, self.inst_vbo);
-        c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(@sizeOf(Instance) * self.inst.len), null, c.GL_STREAM_DRAW);
-        c.glEnableVertexAttribArray(1);
-        c.glVertexAttribPointer(1, 4, c.GL_FLOAT, c.GL_FALSE, @sizeOf(Instance), null);
-        c.glVertexAttribDivisor(1, 1);
-        c.glBindVertexArray(0);
-        c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
-
-        c.glGenTextures(1, &self.tex);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.tex);
-        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, @intFromFloat(self.width), @intFromFloat(self.height), 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, null);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_NEAREST);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_NEAREST);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
-        c.glGenFramebuffers(1, &self.fbo);
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.fbo);
-        c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, self.tex, 0);
-        const complete = c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) == c.GL_FRAMEBUFFER_COMPLETE;
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
-        if (!complete) {
-            log.err("dot layer framebuffer incomplete", .{});
-            return false;
-        }
-        self.gl_failed = false;
-        self.gl_ready = true;
-        self.inst_dirty = true;
-        self.stale = true;
-        return true;
+        self.flight.step(dt, state.windows, state.focused_address);
     }
 
     pub fn upload(self: *Context, prog: *const shader_mod.ShaderProgram) void {
-        if (!self.ensureGl()) return;
-
-        // The layer is only drawn again when something on it changed: at
-        // rest in silence the dots cost one texture read a pixel.
-        const ink = self.near ++ self.far;
-        const reach = 9.0 * self.pitch;
-        const cursor_moved = !std.meta.eql(self.cursor, self.drawn_cursor) and self.cursorNearDots(reach);
-        const wins_moved = self.win_n != self.drawn_win_n or !std.meta.eql(self.wins, self.drawn_wins);
-        if (self.inst_dirty or cursor_moved or wins_moved or
-            !std.meta.eql(self.heard, self.drawn_heard) or !std.meta.eql(ink, self.drawn_ink)) self.stale = true;
-
-        if (self.stale) {
-            self.stale = false;
-            self.drawn_heard = self.heard;
-            self.drawn_cursor = self.cursor;
-            self.drawn_ink = ink;
-            self.drawn_wins = self.wins;
-            self.drawn_win_n = self.win_n;
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.fbo);
-            c.glViewport(0, 0, @intFromFloat(self.width), @intFromFloat(self.height));
-            c.glClearColor(0, 0, 0, 0);
-            c.glClear(c.GL_COLOR_BUFFER_BIT);
-            if (self.inst_n > 0) {
-                self.du.use(self.prog);
-                self.du.f2(.res, self.width, self.height);
-                self.du.f2(.size, self.side, self.pitch);
-                self.du.f1v(.bands, 6, &self.heard);
-                self.du.f3(.cursor, self.cursor[0], self.cursor[1], reach * 0.6);
-                self.du.f3(.near, self.near[0], self.near[1], self.near[2]);
-                self.du.f3(.far, self.far[0], self.far[1], self.far[2]);
-                self.du.f1(.round, self.round);
-                self.du.f4v(.wins, @intCast(self.win_n), &self.wins);
-                self.du.int(.win_count, @intCast(self.win_n));
-                c.glBindVertexArray(self.vao);
-                if (self.inst_dirty) {
-                    c.glBindBuffer(c.GL_ARRAY_BUFFER, self.inst_vbo);
-                    // A fresh store each time: writing into the one the
-                    // GPU may still be drawing from makes the driver wait.
-                    c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(@sizeOf(Instance) * self.inst.len), null, c.GL_STREAM_DRAW);
-                    c.glBufferSubData(c.GL_ARRAY_BUFFER, 0, @intCast(@sizeOf(Instance) * self.inst_n), self.inst.ptr);
-                }
-                c.glEnable(c.GL_BLEND);
-                c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-                c.glDrawArraysInstanced(c.GL_TRIANGLE_STRIP, 0, 4, @intCast(self.inst_n));
-                c.glDisable(c.GL_BLEND);
-                c.glBindVertexArray(0);
-                c.glBindBuffer(c.GL_ARRAY_BUFFER, 0);
-            }
-            self.inst_dirty = false;
-            c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        // At rest every layer has the same rectangle, and the shader is
+        // given the one.
+        const n: usize = if (self.flight.solo()) 1 else layers;
+        var rects: [layers]Rect = undefined;
+        var counts: [layers][2]f32 = undefined;
+        const out = self.reach + 2.0 * self.pitch;
+        var box = [4]f32{ std.math.floatMax(f32), std.math.floatMax(f32), -std.math.floatMax(f32), -std.math.floatMax(f32) };
+        for (0..n) |k| {
+            const print = self.flight.printed(k);
+            const r = print.rect;
+            rects[k] = r;
+            counts[k] = print.n;
+            box = .{
+                @min(box[0], r[0] - out),
+                @min(box[1], r[1] - out),
+                @max(box[2], r[0] + r[2] + out),
+                @max(box[3], r[1] + r[3] + out),
+            };
         }
+        // Nothing to print: an empty box, and the shader does no more
+        // than fill the background.
+        if (self.flight.gain <= 0) box = .{ 0, 0, -1, -1 };
 
-        self.mu.use(prog.program);
-        c.glActiveTexture(c.GL_TEXTURE0);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.tex);
-        self.mu.int(.layer, 0);
-    }
-
-    /// The cursor, where it is now or where it was drawn, is near enough
-    /// the halo to have swelled a dot.
-    fn cursorNearDots(self: *const Context, reach: f32) bool {
-        if (!self.field.has_target) return false;
-        const lat = &self.field.frames[self.field.cur].lat;
-        const out = @as(f32, @floatFromInt(self.field.reach)) * self.pitch + reach;
-        inline for (.{ self.cursor, self.drawn_cursor }) |p| {
-            if (p[0] > lat.x - out and p[0] < lat.x + lat.w + out and
-                p[1] > lat.top - lat.h - out and p[1] < lat.top + out) return true;
-        }
-        return false;
+        self.u.use(prog.program);
+        self.u.f4v(.rects, @intCast(n), &rects);
+        self.u.f2v(.counts, @intCast(n), &counts);
+        self.u.int(.n, @intCast(n));
+        self.u.f4(.box, box[0], box[1], box[2], box[3]);
+        self.u.f4(.look, self.pitch, self.side, self.round, self.reach);
+        self.u.f3(.ink, self.from, self.to, self.flight.gain);
+        self.u.f1v(.bands, 6, &self.music.bands.smooth);
     }
 
     pub fn deinit(self: *Context) void {
-        if (self.fbo != 0) c.glDeleteFramebuffers(1, &self.fbo);
-        if (self.tex != 0) c.glDeleteTextures(1, &self.tex);
-        if (self.inst_vbo != 0) c.glDeleteBuffers(1, &self.inst_vbo);
-        if (self.quad_vbo != 0) c.glDeleteBuffers(1, &self.quad_vbo);
-        if (self.vao != 0) c.glDeleteVertexArrays(1, &self.vao);
-        if (self.prog != 0) c.glDeleteProgram(self.prog);
         self.music.deinit(self.allocator);
-        self.field.deinit();
-        self.allocator.free(self.inst);
     }
 };
 
 // ---------------------------------------------------------------- tests ---
 
 const testing = std.testing;
-
-fn testField(speed: f32) !Field {
-    return Field.init(testing.allocator, 8, 6, 216, speed, 1);
-}
-
-/// Step until nothing moves. Returns the steps taken.
-fn settle(field: *Field, windows: []const WindowRect, focused: u64, dts: []const f32) usize {
-    var steps: usize = 0;
-    while (steps < 4000) : (steps += 1) {
-        field.step(dts[steps % dts.len], windows, focused);
-        if (!field.active) break;
-    }
-    return steps;
-}
-
-/// Every lit cell of the current lattice has exactly one dot, at rest on
-/// it, and there are no other dots.
-fn expectPrinted(field: *const Field) !void {
-    try testing.expect(!field.active);
-    try testing.expectEqual(field.n_lit, field.n);
-    const lat = &field.frames[field.cur].lat;
-    for (field.lit[0..field.n_lit]) |cell| {
-        try testing.expectEqual(State.landed, field.grid[field.gridIndex(cell).?]);
-    }
-    var seen = std.AutoHashMap(u32, void).init(testing.allocator);
-    defer seen.deinit();
-    for (field.dots[0..field.n]) |d| {
-        try testing.expect(d.landed and !d.pending and !d.fading and d.scale == 1.0);
-        try testing.expectEqual(field.cur, d.frame);
-        try testing.expectEqual(State.landed, field.grid[field.gridIndex(d.cell).?]);
-        try testing.expectEqual(lat.at(d.cell.ix, d.cell.iy), d.pos);
-        const id = (@as(u32, @as(u16, @bitCast(d.cell.ix))) << 16) | @as(u16, @bitCast(d.cell.iy));
-        try testing.expect(!(try seen.fetchPut(id, {}) != null));
-    }
-}
 
 const win_a = WindowRect{ .x = 400, .y = 900, .w = 1203, .h = 757, .address = 0xa };
 const win_b = WindowRect{ .x = 2300, .y = 300, .w = 611, .h = 420, .address = 0xb };
@@ -1125,260 +501,323 @@ const even = [_]f32{1.0 / 120.0};
 // Frames of very uneven length, long and short turn about.
 const uneven = [_]f32{ 1.0 / 240.0, 1.0 / 20.0, 1.0 / 120.0, 1.0 / 30.0, 1.0 / 500.0 };
 
-test "the Bayer matrix holds every number from 0 to 63 once, and repeats every 8 cells" {
-    var seen: [64]bool = @splat(false);
-    for (0..8) |y| for (0..8) |x| {
-        const v = bayer(@intCast(x), @intCast(y));
-        try testing.expect(!seen[v]);
-        seen[v] = true;
-    };
-    try testing.expectEqual(bayer(3, 5), bayer(3 - 16, 5 + 24));
-    // The first two levels are as far apart as the matrix allows.
-    try testing.expectEqual(@as(u8, 0), bayer(0, 0));
-    try testing.expectEqual(@as(u8, 1), bayer(4, 4));
+fn rectOf(win: WindowRect) Rect {
+    return .{ win.x, win.y, win.w, win.h };
 }
 
-test "the first ring of dots is flush against all four sides, whatever the window's size" {
-    var field = try testField(1.0);
-    defer field.deinit();
-    const sizes = [_][2]f32{ .{ 1203, 757 }, .{ 611, 420 }, .{ 1000, 1000 }, .{ 37, 53 }, .{ 3811, 2103 }, .{ 5, 5 } };
-    for (sizes) |s| {
-        var lat = Lattice{ .side = 6, .pitch = 8 };
-        lat.place(.{ .x = 100, .y = 200, .w = s[0], .h = s[1] });
-        lat.nx = Lattice.count(lat.w, 8);
-        lat.ny = Lattice.count(lat.h, 8);
-        const gap = 0.5 * (8.0 - 6.0);
-        // Left and right of the window, above and below it: each dot's
-        // near edge the same small way off the frame.
-        const left = lat.at(-1, 0)[0] + 3.0;
-        const right = lat.at(lat.nx, 0)[0] - 3.0;
-        const above = lat.at(0, -1)[1] - 3.0;
-        const below = lat.at(0, lat.ny)[1] + 3.0;
-        const pitch_x = lat.w / @as(f32, @floatFromInt(lat.nx));
-        const pitch_y = lat.h / @as(f32, @floatFromInt(lat.ny));
-        try testing.expect(@abs((100.0 - left) - gap) <= 0.5 * @abs(pitch_x - 8.0) + 0.5);
-        try testing.expect(@abs((right - (100.0 + lat.w)) - gap) <= 0.5 * @abs(pitch_x - 8.0) + 0.5);
-        try testing.expect(@abs((above - (200.0 + lat.h)) - gap) <= 0.5 * @abs(pitch_y - 8.0) + 0.5);
-        try testing.expect(@abs((200.0 - below) - gap) <= 0.5 * @abs(pitch_y - 8.0) + 0.5);
-        // And every dot sits on whole pixels.
-        const p = lat.at(7, -3);
-        try testing.expectEqual(@round(p[0] - 3.0), p[0] - 3.0);
-        try testing.expectEqual(@round(p[1] - 3.0), p[1] - 3.0);
-    }
-}
-
-test "a halo is thick against the frame, thin at the fringe, and empty under the window" {
-    var field = try testField(1.0);
-    defer field.deinit();
-    _ = settle(&field, &.{win_a}, 0xa, &even);
-    try expectPrinted(&field);
-    const lat = &field.frames[field.cur].lat;
-    var rings: [3][2]usize = @splat(.{ 0, 0 });
-    for (field.lit[0..field.n_lit]) |cell| {
-        try testing.expect(cell.ix < 0 or cell.ix >= lat.nx or cell.iy < 0 or cell.iy >= lat.ny);
-    }
-    // Along the top, the rows 1, 10 and 24 cells out.
-    for ([_]i32{ -1, -10, -24 }, &rings) |iy, *ring| {
-        var ix: i32 = 0;
-        while (ix < lat.nx) : (ix += 1) {
-            ring[1] += 1;
-            if (field.grid[field.gridIndex(.{ .ix = @intCast(ix), .iy = @intCast(iy) }).?] != .off) ring[0] += 1;
-        }
-    }
-    try testing.expectEqual(rings[0][1], rings[0][0]);
-    try testing.expect(rings[1][0] * 3 > rings[1][1] and rings[1][0] * 3 < rings[1][1] * 2);
-    try testing.expect(rings[2][0] > 0 and rings[2][0] * 6 < rings[2][1]);
-}
-
-test "focus moving between windows of any sizes ends with one dot on every lit cell" {
-    var field = try testField(1.0);
-    defer field.deinit();
-    const all = [_]WindowRect{ win_a, win_b, win_c };
-    _ = settle(&field, &all, 0xa, &even);
-    try expectPrinted(&field);
-    const n_a = field.n;
-    // To a smaller window (dots merge), a larger (dots split), and back.
-    for ([_]u64{ 0xb, 0xc, 0xa, 0xc, 0xb }) |addr| {
-        const steps = settle(&field, &all, addr, &even);
-        try testing.expect(steps > 30 and steps < 600);
-        try expectPrinted(&field);
-        try testing.expectEqual(addr, field.frames[field.cur].address);
-    }
-    _ = settle(&field, &all, 0xa, &even);
-    try testing.expectEqual(n_a, field.n);
-}
-
-test "dots in flight stay near the windows they fly between, and never jump" {
-    var field = try testField(1.0);
-    defer field.deinit();
-    const all = [_]WindowRect{ win_a, win_b };
-    _ = settle(&field, &all, 0xa, &even);
-    const inst = try testing.allocator.alloc(Instance, max_cells);
-    defer testing.allocator.free(inst);
-    const before = try testing.allocator.alloc([2]f32, max_cells);
-    defer testing.allocator.free(before);
+/// Step until every layer is on the focused window. Returns the steps.
+fn settle(flight: *Flight, windows: []const WindowRect, focused: u64, dts: []const f32) usize {
     var steps: usize = 0;
+    while (steps < 4000) : (steps += 1) {
+        flight.step(dts[steps % dts.len], windows, focused);
+        if (flight.solo() and flight.gain == 1.0) break;
+    }
+    return steps;
+}
+
+fn expectOn(flight: *const Flight, win: WindowRect) !void {
+    try testing.expect(flight.solo());
+    for (0..layers) |k| try testing.expectEqual(rectOf(win), flight.rect(k));
+}
+
+test "a lattice has an odd number of cells each way, of very nearly the pitch asked for" {
+    for ([_]f32{ 5, 37, 611, 1000, 1203, 3811 }) |len| {
+        const n = count(len, 5);
+        try testing.expectEqual(@as(f32, 1), @mod(n, 2.0));
+        if (len >= 100) try testing.expect(@abs(len / n - 5.0) < 0.3);
+    }
+    try testing.expectEqual(@as(f32, 1), count(2, 5));
+}
+
+test "the halo comes up on the focused window without flying there" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    flight.step(1.0 / 120.0, &.{ win_a, win_b }, 0xa);
+    try expectOn(&flight, win_a);
+    try testing.expect(flight.gain > 0 and flight.gain < 0.1);
+    const steps = settle(&flight, &.{ win_a, win_b }, 0xa, &even);
+    try testing.expect(steps > 20 and steps < 120);
+    try expectOn(&flight, win_a);
+}
+
+test "focus moving sends every layer to the new window, each in its own time, and all arrive" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    const all = [_]WindowRect{ win_a, win_b, win_c };
+    _ = settle(&flight, &all, 0xa, &even);
+
+    flight.step(1.0 / 120.0, &all, 0xb);
+    try testing.expect(!flight.solo());
+    // A sixth of a second on, some are away and some have yet to leave.
+    for (0..20) |_| flight.step(1.0 / 120.0, &all, 0xb);
+    var left: usize = 0;
+    for (0..layers) |k| {
+        if (!std.meta.eql(flight.rect(k), rectOf(win_a))) left += 1;
+    }
+    try testing.expect(left > 4 and left < layers);
+
+    for ([_]u64{ 0xb, 0xc, 0xa }) |addr| {
+        const steps = settle(&flight, &all, addr, &even);
+        try testing.expect(steps < 400);
+        try expectOn(&flight, all[addr - 0xa]);
+    }
+}
+
+test "a layer in flight stays between the windows it flies between, and never jumps" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    const all = [_]WindowRect{ win_a, win_b };
+    _ = settle(&flight, &all, 0xa, &even);
+    var before: [layers]Rect = undefined;
     var flown = false;
-    while (steps < 2000) : (steps += 1) {
-        const n0 = field.n;
-        for (field.dots[0..n0], before[0..n0]) |d, *b| b.* = d.pos;
-        field.step(1.0 / 120.0, &all, 0xb);
-        // Dots are only ever removed by moving the last into their
-        // place, so those that kept their place are the same dots.
-        for (field.dots[0..@min(n0, field.n)], before[0..@min(n0, field.n)], 0..) |d, b, i| {
-            try testing.expect(std.math.isFinite(d.pos[0]) and std.math.isFinite(d.pos[1]));
-            try testing.expect(d.pos[0] > -400 and d.pos[0] < 3700 and d.pos[1] > -400 and d.pos[1] < 2400);
-            const moved = @sqrt((d.pos[0] - b[0]) * (d.pos[0] - b[0]) + (d.pos[1] - b[1]) * (d.pos[1] - b[1]));
-            if (i < field.n and field.n == n0) try testing.expect(moved < 90.0);
-            if (moved > 20.0) flown = true;
+    for (0..600) |_| {
+        for (0..layers) |k| before[k] = flight.rect(k);
+        flight.step(1.0 / 120.0, &all, 0xb);
+        for (0..layers) |k| {
+            const r = flight.rect(k);
+            inline for (0..4) |i| try testing.expect(std.math.isFinite(r[i]));
+            try testing.expect(r[0] > -600 and r[0] < 3600 and r[1] > -900 and r[1] < 2200);
+            try testing.expect(r[2] > 400 and r[2] < 1400 and r[3] > 250 and r[3] < 900);
+            const moved = @sqrt((r[0] - before[k][0]) * (r[0] - before[k][0]) + (r[1] - before[k][1]) * (r[1] - before[k][1]));
+            try testing.expect(moved < 150.0);
+            if (moved > 15.0) flown = true;
         }
-        if (!field.active) break;
     }
     try testing.expect(flown);
-    try expectPrinted(&field);
+    try expectOn(&flight, win_b);
 }
 
-test "frames of very uneven length land the dots just the same" {
-    var field = try testField(1.0);
-    defer field.deinit();
+test "frames of very uneven length land the layers just the same" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
     const all = [_]WindowRect{ win_a, win_b, win_c };
-    _ = settle(&field, &all, 0xa, &uneven);
-    try expectPrinted(&field);
+    _ = settle(&flight, &all, 0xa, &uneven);
     for ([_]u64{ 0xc, 0xb, 0xa }) |addr| {
         var steps: usize = 0;
         while (steps < 4000) : (steps += 1) {
-            field.step(uneven[steps % uneven.len], &all, addr);
-            for (field.dots[0..field.n]) |d| {
-                try testing.expect(std.math.isFinite(d.pos[0]) and std.math.isFinite(d.vel[0]));
-                try testing.expect(@abs(d.pos[0]) < 6000 and @abs(d.pos[1]) < 6000);
-                try testing.expect(@abs(d.vel[0]) < 40000 and @abs(d.vel[1]) < 40000);
-            }
-            if (!field.active) break;
+            flight.step(uneven[steps % uneven.len], &all, addr);
+            for (flight.layer) |l| inline for (0..4) |i| {
+                try testing.expect(std.math.isFinite(l.off[i]) and std.math.isFinite(l.vel[i]));
+                try testing.expect(@abs(l.off[i]) < 4000 and @abs(l.vel[i]) < 40000);
+            };
+            if (flight.solo()) break;
         }
-        try testing.expect(steps < 700);
-        try expectPrinted(&field);
+        try testing.expect(steps < 500);
+        try expectOn(&flight, all[addr - 0xa]);
     }
 }
 
-test "focus hopping about faster than the dots can land still ends printed" {
-    var field = try testField(1.0);
-    defer field.deinit();
+test "focus hopping about faster than the layers can land still ends on the last window" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
     const all = [_]WindowRect{ win_a, win_b, win_c };
-    _ = settle(&field, &all, 0xa, &even);
+    _ = settle(&flight, &all, 0xa, &even);
     const hops = [_]u64{ 0xb, 0xc, 0xa, 0xb, 0xa, 0xc, 0xb, 0xc, 0xa, 0xc, 0xb, 0xa };
-    for (hops, 0..) |addr, k| {
+    var before: [layers]Rect = undefined;
+    for (hops, 0..) |addr, n| {
         // From an eighth to a third of a second on each window.
-        for (0..15 + (k * 7) % 26) |_| {
-            field.step(1.0 / 120.0, &all, addr);
-            try testing.expect(field.n <= max_cells);
+        for (0..15 + (n * 7) % 26) |_| {
+            for (0..layers) |k| before[k] = flight.rect(k);
+            flight.step(1.0 / 120.0, &all, addr);
+            // Wherever focus goes, no layer jumps to follow it.
+            for (0..layers) |k| {
+                const r = flight.rect(k);
+                try testing.expect(@abs(r[0] - before[k][0]) < 150 and @abs(r[1] - before[k][1]) < 150);
+            }
         }
     }
-    _ = settle(&field, &all, 0xc, &even);
-    try expectPrinted(&field);
-    try testing.expectEqual(@as(u64, 0xc), field.frames[field.cur].address);
+    _ = settle(&flight, &all, 0xc, &even);
+    try expectOn(&flight, win_c);
 }
 
-test "a moved window carries its halo, and a resized one is printed afresh" {
-    var field = try testField(1.0);
-    defer field.deinit();
+test "with no chaos a moved or resized window has its halo that very frame" {
+    var flight = Flight.init(5, 1.0, 0.0, 1);
     var win = win_a;
-    _ = settle(&field, &.{win}, 0xa, &even);
-    const n0 = field.n;
-    const first = field.dots[0];
-
-    // Moved: the same dots, each the same way off the window.
-    win.x += 333;
-    win.y -= 121;
-    field.step(1.0 / 120.0, &.{win}, 0xa);
-    field.step(1.0 / 120.0, &.{win}, 0xa);
-    try expectPrinted(&field);
-    try testing.expectEqual(n0, field.n);
-    try testing.expectEqual(first.pos[0] + 333, field.dots[0].pos[0]);
-    try testing.expectEqual(first.pos[1] - 121, field.dots[0].pos[1]);
-
-    // Resized a few px at a time, as an animation or a drag would.
-    for (0..90) |k| {
-        win.w += 5;
-        win.h -= 3;
-        field.step(1.0 / 120.0, &.{win}, 0xa);
-        if (k % 30 == 0) try testing.expect(field.n > n0 / 2 and field.n < n0 * 2);
+    _ = settle(&flight, &.{win}, 0xa, &even);
+    for (0..60) |k| {
+        win.x += if (k < 30) 17 else -9;
+        win.y -= 4;
+        win.w += if (k % 2 == 0) 21 else -6;
+        win.h += 3;
+        flight.step(1.0 / 120.0, &.{win}, 0xa);
+        try expectOn(&flight, win);
     }
-    _ = settle(&field, &.{win}, 0xa, &even);
-    try expectPrinted(&field);
-    try testing.expect(field.n != n0);
 }
 
-test "a window resized about its middle keeps every dot within a cell or two of its place" {
-    var field = try testField(1.0);
-    defer field.deinit();
+test "a spring, damped fully or not, comes to rest however uneven the frames" {
+    for ([_]f32{ 1.0, 0.8, 0.5, 0.28 }) |damping| for ([_]f32{ 6.5, 12, 28 }) |omega| {
+        var x: f32 = 300;
+        var v: f32 = -900;
+        var furthest: f32 = 0;
+        for (0..1500) |n| {
+            const now = spring(x, v, omega, damping, uneven[n % uneven.len]);
+            x = now[0];
+            v = now[1];
+            try testing.expect(std.math.isFinite(x) and std.math.isFinite(v));
+            furthest = @max(furthest, @abs(x));
+        }
+        try testing.expect(furthest <= 300.0);
+        try testing.expect(@abs(x) < 0.01 and @abs(v) < 0.1);
+        // One long step lands where many short ones do.
+        const one = spring(300, -900, omega, damping, 0.05);
+        var many = [2]f32{ 300, -900 };
+        for (0..50) |_| many = spring(many[0], many[1], omega, damping, 0.001);
+        try testing.expect(@abs(one[0] - many[0]) < 0.05);
+    };
+}
+
+test "a window that is moved or resized shakes its halo loose, and the halo gathers on it again" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
     var win = win_a;
-    _ = settle(&field, &.{win}, 0xa, &even);
-    // Growing fast, then shrinking, both edges moving: a pop-in, or a
-    // tiled window given more room.
-    for (0..80) |k| {
-        const grow: f32 = if (k < 40) 9 else -7;
-        win.x -= grow;
-        win.w += 2 * grow;
-        win.y -= 0.5 * grow;
-        win.h += grow;
-        field.step(1.0 / 120.0, &.{win}, 0xa);
-        const lat = &field.frames[field.cur].lat;
-        for (field.dots[0..field.n]) |d| {
-            const to = lat.at(d.cell.ix, d.cell.iy);
-            try testing.expect(@abs(d.pos[0] - to[0]) < 20 and @abs(d.pos[1] - to[1]) < 20);
+    _ = settle(&flight, &.{win}, 0xa, &even);
+    var before: [layers]Rect = undefined;
+    var widest: f32 = 0;
+    // Dragged for half a second, then resized for a quarter.
+    for (0..90) |n| {
+        if (n < 60) {
+            win.x += 11;
+            win.y -= 5;
+        } else {
+            win.w += 9;
+            win.h -= 4;
+        }
+        for (0..layers) |k| before[k] = flight.rect(k);
+        flight.step(uneven[n % uneven.len], &.{win}, 0xa);
+        var lo: f32 = std.math.floatMax(f32);
+        var hi: f32 = -std.math.floatMax(f32);
+        for (0..layers) |k| {
+            const r = flight.rect(k);
+            inline for (0..4) |i| try testing.expect(std.math.isFinite(r[i]));
+            // Loose, but not lost, and never jumping.
+            try testing.expect(@abs(r[0] - win.x) < 500 and @abs(r[1] - win.y) < 500);
+            try testing.expect(@abs(r[2] - win.w) < 200 and @abs(r[3] - win.h) < 200);
+            try testing.expect(@abs(r[0] - before[k][0]) < 120 and @abs(r[1] - before[k][1]) < 120);
+            lo = @min(lo, r[0]);
+            hi = @max(hi, r[0]);
+        }
+        widest = @max(widest, hi - lo);
+    }
+    // The layers were all over the place.
+    try testing.expect(widest > 40.0);
+    try testing.expect(!flight.solo());
+    const steps = settle(&flight, &.{win}, 0xa, &uneven);
+    try testing.expect(steps > 10 and steps < 400);
+    try expectOn(&flight, win);
+}
+
+test "with no chaos a flight is straight and settles without overshooting" {
+    var flight = Flight.init(5, 1.0, 0.0, 1);
+    // Straight across: nothing should ever be beyond the new window.
+    const b = WindowRect{ .x = 2300, .y = 900, .w = 1203, .h = 757, .address = 0xb };
+    _ = settle(&flight, &.{ win_a, b }, 0xa, &even);
+    for (0..600) |_| {
+        flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb);
+        for (0..layers) |k| {
+            const r = flight.rect(k);
+            try testing.expect(r[0] >= 399.5 and r[0] <= 2300.5);
+            try testing.expectEqual(@as(f32, 1203), r[2]);
         }
     }
-    _ = settle(&field, &.{win}, 0xa, &even);
-    try expectPrinted(&field);
+    try expectOn(&flight, b);
 }
 
-test "with nothing focused the dots shrink away, and grow again when focus returns" {
-    var field = try testField(1.0);
-    defer field.deinit();
-    _ = settle(&field, &.{win_a}, 0xa, &even);
-    try testing.expect(field.n > 1000);
+test "a wild flight scatters the layers every way, and they still all land" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    const b = WindowRect{ .x = 2300, .y = 900, .w = 1203, .h = 757, .address = 0xb };
+    _ = settle(&flight, &.{ win_a, b }, 0xa, &even);
+    var widest: f32 = 0;
+    var swelled = false;
+    var steps: usize = 0;
+    while (steps < 600) : (steps += 1) {
+        flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb);
+        // Straight across, so any spread up and down is the throw's.
+        var lo: f32 = std.math.floatMax(f32);
+        var hi: f32 = -std.math.floatMax(f32);
+        for (0..layers) |k| {
+            const r = flight.rect(k);
+            lo = @min(lo, r[1]);
+            hi = @max(hi, r[1]);
+            if (@abs(r[2] - 1203) > 8) swelled = true;
+        }
+        widest = @max(widest, hi - lo);
+        if (steps > 10 and flight.solo()) break;
+    }
+    try testing.expect(widest > 300.0 and swelled);
+    try testing.expect(steps < 330);
+    try expectOn(&flight, b);
+}
+
+test "a layer in flight is printed on the focused window's own lattice" {
+    const target = Rect{ 400, 900, 1203, 757 };
+    const cells = [2]f32{ count(1203, 5), count(757, 5) };
+    const step = [2]f32{ 1203 / cells[0], 757 / cells[1] };
+    const offs = [_]Rect{ .{ 0.9, -1.4, 0.2, -0.7 }, .{ 2.6, 2.4, 0, 0 }, .{ -733.3, 412.9, 61.4, -38.2 }, .{ 55, 55, -3000, -3000 }, .{ 1e-3, 0, 4.9, 5.1 } };
+    for (offs) |off| {
+        const r = Rect{ target[0] + off[0], target[1] + off[1], @max(1.0, target[2] + off[2]), @max(1.0, target[3] + off[3]) };
+        const print = registered(target, r, 5);
+        inline for (0..2) |a| {
+            // A whole number of the window's cells from it, and an odd
+            // number of them across, each the window's own size.
+            const along = (print.rect[a] - target[a]) / step[a];
+            try testing.expect(@abs(along - @round(along)) < 1e-3);
+            try testing.expectEqual(@as(f32, 1), @mod(print.n[a], 2.0));
+            try testing.expect(print.n[a] >= 1);
+            try testing.expect(@abs(print.rect[2 + a] / print.n[a] - step[a]) < 1e-4);
+            // And as near where it is as the lattice allows.
+            try testing.expect(@abs(print.rect[a] - r[a]) <= 0.5 * step[a] + 1e-3);
+        }
+    }
+    // Within half a cell of the window it is printed on the window.
+    try testing.expectEqual(target, registered(target, .{ 401.9, 898.2, 1205, 754 }, 5).rect);
+}
+
+test "a window that moves while layers are on their way carries them along" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    var b = win_b;
+    _ = settle(&flight, &.{ win_a, b }, 0xa, &even);
+    for (0..10) |_| flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb);
+    // One in flight and one yet to leave.
+    var flying: ?usize = null;
+    var waiting: ?usize = null;
+    for (flight.layer, 0..) |l, k| {
+        if (l.waiting and l.wait > 0.02) waiting = k;
+        if (!l.waiting and !l.landed) flying = k;
+    }
+    const was_flying = flight.rect(flying.?);
+    const was_waiting = flight.rect(waiting.?);
+    const dt: f32 = 1.0 / 2000.0;
+    b.x += 300;
+    flight.step(dt, &.{ win_a, b }, 0xb);
+    // The one in flight has gone with the window, bar its own motion in
+    // that half millisecond; the one still on the old window has not.
+    try testing.expect(@abs(flight.rect(flying.?)[0] - (was_flying[0] + 300)) < 4.0);
+    try testing.expectEqual(was_waiting, flight.rect(waiting.?));
+}
+
+test "a layer waiting to leave rides with the window it is still on" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    var a = win_a;
+    _ = settle(&flight, &.{ a, win_c }, 0xa, &even);
+    flight.step(1.0 / 120.0, &.{ a, win_c }, 0xc);
+    var waiting: ?usize = null;
+    for (flight.layer, 0..) |l, k| {
+        if (l.waiting and l.wait > 0.05) waiting = k;
+    }
+    a.x -= 50;
+    flight.step(1.0 / 120.0, &.{ a, win_c }, 0xc);
+    try testing.expectEqual(rectOf(a), flight.rect(waiting.?));
+}
+
+test "with nothing focused the tone sinks to nothing, and rises again when focus returns" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    _ = settle(&flight, &.{win_a}, 0xa, &even);
+    try testing.expectEqual(@as(f32, 1), flight.gain);
 
     // The focused window is no longer on the strip.
-    const steps = settle(&field, &.{win_b}, 0xa, &even);
-    try testing.expect(steps > 10 and steps < 120);
-    try testing.expectEqual(@as(usize, 0), field.n);
+    var steps: usize = 0;
+    while (flight.gain > 0 and steps < 1000) : (steps += 1) flight.step(1.0 / 120.0, &.{win_b}, 0xa);
+    try testing.expect(steps > 30 and steps < 80);
+    try testing.expectEqual(@as(f32, 0), flight.gain);
+    // It went out where it was.
+    try testing.expectEqual(rectOf(win_a), flight.rect(0));
 
-    field.step(1.0 / 120.0, &.{win_b}, 0xb);
-    try testing.expect(field.n > 300);
-    const inst = try testing.allocator.alloc(Instance, max_cells);
-    defer testing.allocator.free(inst);
-    // Grown, not flown: nothing is drawn the instant focus arrives.
-    try testing.expectEqual(@as(usize, 0), field.instances(inst));
-    _ = settle(&field, &.{win_b}, 0xb, &even);
-    try expectPrinted(&field);
-    try testing.expectEqual(field.n, field.instances(inst));
-}
-
-test "a dot waiting to leave rides with the window it is still on" {
-    var field = try testField(1.0);
-    defer field.deinit();
-    var a = win_a;
-    _ = settle(&field, &.{ a, win_c }, 0xa, &even);
-    field.step(1.0 / 120.0, &.{ a, win_c }, 0xc);
-    // The last to leave: still waiting after a frame.
-    var waiting: ?usize = null;
-    for (field.dots[0..field.n], 0..) |d, i| {
-        if (d.pending and d.landed and d.wait > 0.1) waiting = i;
-    }
-    const i = waiting.?;
-    const was = field.dots[i].pos;
-    a.x -= 50;
-    field.step(1.0 / 120.0, &.{ a, win_c }, 0xc);
-    try testing.expect(field.dots[i].pending);
-    try testing.expectEqual(was[0] - 50, field.dots[i].pos[0]);
-    try testing.expectEqual(was[1], field.dots[i].pos[1]);
-}
-
-test "at rest nothing is worked out" {
-    var field = try testField(1.0);
-    defer field.deinit();
-    _ = settle(&field, &.{win_a}, 0xa, &even);
-    try testing.expect(!field.active);
-    for (0..10) |_| field.step(1.0 / 120.0, &.{win_a}, 0xa);
-    try testing.expect(!field.active);
+    flight.step(1.0 / 120.0, &.{win_b}, 0xb);
+    try expectOn(&flight, win_b);
+    _ = settle(&flight, &.{win_b}, 0xb, &even);
+    try testing.expectEqual(@as(f32, 1), flight.gain);
 }

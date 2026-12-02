@@ -1,13 +1,13 @@
 # Probe for dither: the halo at rest round the focused window, focus moved
-# to the other window with a run of grabs while the dots fly, the focused
-# window resized, and the cursor brought up to the halo.
+# to the other window with a run of grabs while the layers fly, the
+# focused window resized, and the cursor brought up to the halo.
 #
 #   HG_BMODE=2560x1440 scripts/hypr-harness.sh scripts/dither.probe.sh
 #
 # HG_MUSIC=true HG_SINK=<null sink> lets it hear a track played into that
 # sink (see voltaic.probe.sh). HG_SHOTS (6) grabs of the flight, HG_GAP
 # (0.12s) apart; HG_THEME the theme; HG_SIZE, HG_DOT, HG_REACH, HG_SPEED,
-# HG_ROUND, HG_FROM and HG_TO the [dither] knobs.
+# HG_CHAOS, HG_ROUND, HG_FROM and HG_TO the [dither] knobs.
 # Produces $OUT/shots/dither-*.png.
 
 # Screenshots only, so hidden (15fps) is fine; HG_SHOW=1 to watch it.
@@ -24,9 +24,10 @@ smoothing = 0.001
 [dither]
 music = ${HG_MUSIC:-false}
 size = ${HG_SIZE:-1.0}
-dot = ${HG_DOT:-0.7}
+dot = ${HG_DOT:-0.6}
 reach = ${HG_REACH:-1.0}
 speed = ${HG_SPEED:-1.0}
+chaos = ${HG_CHAOS:-1.0}
 round = ${HG_ROUND:-0.0}
 from = ${HG_FROM:-5}
 to = ${HG_TO:-4}
@@ -43,7 +44,7 @@ move_cursor $((BX + 40)) $((BY + 40)) || true
 sleep 3
 grab dither-rest "$MON_B"
 
-# Focus moves from the second window to the first, and the dots fly.
+# Focus moves from the second window to the first, and the layers fly.
 ADDR_A=$(hcj clients | jq -r '.[]|select(.class=="fx-a")|.address')
 ADDR_B=$(hcj clients | jq -r '.[]|select(.class=="fx-b")|.address')
 E "hl.dispatch(hl.dsp.focus({ window = 'address:$ADDR_A' }))" >/dev/null
@@ -53,16 +54,26 @@ for i in $(seq 1 "${HG_SHOTS:-6}"); do
 done
 sleep 2; grab dither-landed "$MON_B"
 
-# The focused window grows, and the halo is printed afresh round it.
+# The focused window grows, which shakes the halo loose, and it gathers
+# round the window again.
 E "hl.dispatch(hl.dsp.window.resize({ x = 780, y = 520, relative = false }))" >/dev/null
 sleep 0.15; grab dither-resizing "$MON_B"
+sleep 0.25; grab dither-resizing-2 "$MON_B"
 sleep 2; grab dither-resized "$MON_B"
+
+# And is moved, the same.
+E "hl.dispatch(hl.dsp.window.move({ x = $((BX + ${HG_AX:-300} + 500)), y = $((BY + ${HG_AY:-260} + 240)), relative = false }))" >/dev/null
+sleep 0.15; grab dither-moving "$MON_B"
+sleep 0.25; grab dither-moving-2 "$MON_B"
+sleep 2; grab dither-moved "$MON_B"
+E "hl.dispatch(hl.dsp.window.move({ x = $((BX + ${HG_AX:-300} - 80)), y = $((BY + ${HG_AY:-260} - 40)), relative = false }))" >/dev/null
+sleep 2
 
 # The cursor against the halo swells the dots it is over.
 move_cursor $((BX + ${HG_AX:-300} - 60)) $((BY + ${HG_AY:-260} + 200)) || true
 sleep 0.6; grab dither-cursor "$MON_B"
 
-# And back again, twice over, faster than the dots can land.
+# And back again, twice over, faster than the layers can land.
 E "hl.dispatch(hl.dsp.focus({ window = 'address:$ADDR_B' }))" >/dev/null; sleep 0.3
 E "hl.dispatch(hl.dsp.focus({ window = 'address:$ADDR_A' }))" >/dev/null; sleep 0.3
 E "hl.dispatch(hl.dsp.focus({ window = 'address:$ADDR_B' }))" >/dev/null; sleep 0.25
