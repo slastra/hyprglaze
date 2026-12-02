@@ -23,7 +23,11 @@ const WindowRect = shader_mod.ShaderProgram.WindowRect;
 //   - A cell's threshold is taken by counting in from the nearer edge, so
 //     the pattern is the same at all four corners and mirrors itself
 //     about the middle column and the middle row.
-//   - Its tone comes from how far out it is.
+//   - Its tone comes from how far out it is, as a share of how far the
+//     halo reaches from the nearest point of the frame. That is more
+//     here and less there, in smooth lobes along the frame, so the
+//     halo's edge is ragged: it swells out in places and is pinched
+//     close in others. The lobes are fixed to the window's corner.
 //
 // So the halo is always whole and exact for whatever rectangle it is
 // given: each side's dots stay with that side, and columns come and go
@@ -398,6 +402,10 @@ pub const Context = struct {
     side: f32,
     round: f32,
     reach: f32,
+    /// How ragged the halo's edge is (0 = even), and how long its lobes
+    /// are along the frame.
+    ragged: f32,
+    lobe: f32,
     /// Palette slots of the color against the frame and at the fringe
     /// (-1 = the foreground).
     from: f32,
@@ -411,6 +419,7 @@ pub const Context = struct {
         .look = "iDitherLook",
         .ink = "iDitherInk",
         .bands = "iDitherBands[0]",
+        .shape = "iDitherShape",
     }) = .{},
 
     pub fn init(allocator: std.mem.Allocator, width: f32, height: f32, params: config_mod.EffectParams) !Context {
@@ -438,8 +447,11 @@ pub const Context = struct {
             .pitch = pitch,
             .side = side,
             .round = std.math.clamp(params.getFloat("round", 0.0), 0.0, 1.0),
-            // A fortieth of the screen's height: some ten cells.
-            .reach = 0.025 * h * std.math.clamp(params.getFloat("reach", 1.0), 0.2, 16.0),
+            // A sixtieth of the screen's height: nine cells.
+            .reach = h / 60.0 * std.math.clamp(params.getFloat("reach", 1.0), 0.3, 24.0),
+            .ragged = std.math.clamp(params.getFloat("ragged", 1.0), 0.0, 1.5),
+            // A lobe is a thirtieth of the screen's height long.
+            .lobe = h / 30.0 * std.math.clamp(params.getFloat("lobe", 1.0), 0.2, 10.0),
             .from = @floatFromInt(std.math.clamp(params.getInt("from", 5), -1, 15)),
             .to = @floatFromInt(std.math.clamp(params.getInt("to", 4), -1, 15)),
         };
@@ -457,7 +469,7 @@ pub const Context = struct {
         const n: usize = if (self.flight.solo()) 1 else layers;
         var rects: [layers]Rect = undefined;
         var counts: [layers][2]f32 = undefined;
-        const out = self.reach + 2.0 * self.pitch;
+        const out = self.reach * (1.0 + 0.65 * self.ragged) + 2.0 * self.pitch;
         var box = [4]f32{ std.math.floatMax(f32), std.math.floatMax(f32), -std.math.floatMax(f32), -std.math.floatMax(f32) };
         for (0..n) |k| {
             const print = self.flight.printed(k);
@@ -483,6 +495,7 @@ pub const Context = struct {
         self.u.f4(.look, self.pitch, self.side, self.round, self.reach);
         self.u.f3(.ink, self.from, self.to, self.flight.gain);
         self.u.f1v(.bands, 6, &self.music.bands.smooth);
+        self.u.f2(.shape, self.ragged, self.lobe);
     }
 
     pub fn deinit(self: *Context) void {

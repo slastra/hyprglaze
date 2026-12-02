@@ -31,6 +31,7 @@ uniform vec4 iDitherBox;             // nothing is inked outside this: left, bot
 uniform vec4 iDitherLook;            // a cell's pitch px, a dot's side px, how round its corners, the halo's reach px
 uniform vec3 iDitherInk;             // palette slots against the frame and at the fringe, the tone's strength
 uniform float iDitherBands[6];       // bass to top, 0 in silence
+uniform vec2 iDitherShape;           // how ragged the halo's edge is (0 = even), how long its lobes are px
 
 out vec4 fragColor;
 
@@ -47,6 +48,34 @@ float bayer(ivec2 c) {
         v |= (((xb ^ yb) << 1) | yb) << (2 * (2 - b));
     }
     return float(v);
+}
+
+// A number from 0 to 1 for each whole point.
+float speck(vec2 c) {
+    uint h = uint(int(c.x)) * 0x8da6b343u + uint(int(c.y)) * 0xd8163841u;
+    h ^= h >> 15; h *= 0x2c1b3c6du;
+    h ^= h >> 12; h *= 0x297a2d39u;
+    h ^= h >> 15;
+    return float(h >> 8) / 16777216.0;
+}
+
+// Smooth lumps a unit across, 0 to 1.
+float lumps(vec2 q) {
+    vec2 i = floor(q), f = fract(q);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(speck(i), speck(i + vec2(1.0, 0.0)), f.x),
+               mix(speck(i + vec2(0.0, 1.0)), speck(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+// How far the halo reaches out from the point `on` of the frame, as a
+// share of its reach: more here and less there, in lobes, so its edge is
+// ragged. The same for every layer, so they all print the one shape.
+float ragged(vec2 on) {
+    if (iDitherShape.x <= 0.0) return 1.0;
+    vec2 q = on / iDitherShape.y;
+    float n = 0.65 * lumps(q) + 0.35 * lumps(q * 2.3 + 17.0);
+    n = smoothstep(0.22, 0.78, n);
+    return max(0.15, 1.0 + iDitherShape.x * 1.3 * (n - 0.5));
 }
 
 // Which layer a cell belongs to.
@@ -76,7 +105,7 @@ float layer(int k, vec2 p, out float shade) {
     vec2 n = iDitherCounts[k];
     float pitch = iDitherLook.x, reach = iDitherLook.w;
     vec2 rel = p - r.xy;
-    float out_ = reach + 2.0 * pitch;
+    float out_ = reach * (1.0 + 0.65 * iDitherShape.x) + 2.0 * pitch;
     if (rel.x < -out_ || rel.y < -out_ || rel.x > r.z + out_ || rel.y > r.w + out_) return 0.0;
 
     // The lattice, stretched to fit the rectangle exactly.
@@ -88,7 +117,9 @@ float layer(int k, vec2 p, out float shade) {
     if (g.x + g.y == 0.0) return 0.0;  // under the window
 
     // From the frame to the cell's middle, less the half cell that puts
-    // the first ring at no distance at all.
+    // the first ring at no distance at all, as a share of how far the
+    // halo reaches from the nearest point of the frame.
+    reach *= ragged(clamp((i + 0.5) * cell, vec2(0.0), r.zw));
     float d = max(length(max(g - 0.5, 0.0)) - 0.5, 0.0) * pitch / reach;
     if (d >= 1.0) return 0.0;
     float tone = pow(1.0 - d, GAMMA);

@@ -7,7 +7,8 @@
 # HG_MUSIC=true HG_SINK=<null sink> lets it hear a track played into that
 # sink (see voltaic.probe.sh). HG_SHOTS (6) grabs of the flight, HG_GAP
 # (0.12s) apart; HG_THEME the theme; HG_SIZE, HG_DOT, HG_REACH, HG_SPEED,
-# HG_CHAOS, HG_ROUND, HG_FROM and HG_TO the [dither] knobs.
+# HG_CHAOS, HG_RAGGED, HG_LOBE, HG_ROUND, HG_FROM and HG_TO the [dither]
+# knobs.
 # Produces $OUT/shots/dither-*.png.
 
 # Screenshots only, so hidden (15fps) is fine; HG_SHOW=1 to watch it.
@@ -28,6 +29,8 @@ dot = ${HG_DOT:-0.5}
 reach = ${HG_REACH:-1.0}
 speed = ${HG_SPEED:-1.0}
 chaos = ${HG_CHAOS:-1.0}
+ragged = ${HG_RAGGED:-1.0}
+lobe = ${HG_LOBE:-1.0}
 round = ${HG_ROUND:-0.0}
 from = ${HG_FROM:-5}
 to = ${HG_TO:-4}

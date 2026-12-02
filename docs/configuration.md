@@ -221,7 +221,10 @@ music = true          # each wave swells with its own band (the bass heavily, th
 [dither]
 size = 1.0            # how big a cell of the dither is (0.5-8); 1 is 4 px on a 4K screen
 dot = 0.5             # how much of its cell a dot fills (0.2-1); a pixel is always left clear either side
-reach = 1.0           # how far out the halo goes (0.2-16); 1 is a fortieth of the screen's height
+reach = 1.0           # how far out the halo goes (0.3-24); 1 is a sixtieth of the screen's height
+ragged = 1.0          # how irregular the halo's edge is (0-1.5): it swells out in lobes and is pinched in
+                      #   between; 0 = an even band
+lobe = 1.0            # how long those lobes are along the frame (0.2-10); 1 is a thirtieth of the screen's height
 chaos = 1.0           # how wild it is (0-3): how far the dots are thrown about as they fly to a newly
                       #   focused window, and how far moving or resizing a window shakes its halo loose;
                       #   0 = straight flights, and a halo that follows its window exactly
