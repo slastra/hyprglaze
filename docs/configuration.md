@@ -12,7 +12,7 @@ has the short version.
 # Effects: particles, windowglow, concentric, fluid, starfield,
 #          visualizer, milkdrop, glitch, buddy, ai-buddy, tide, fire, swarm,
 #          voltaic, moire, ivy, whorl, weft, crystal, fur, amorphous, laser,
-#          flux, coral, cellbloom, orbs, memphis, darkwave, skein
+#          flux, coral, cellbloom, orbs, memphis, darkwave, skein, dither
 effect = "fluid"
 theme = "Rosé Pine"
 # output = "DP-1"     # monitor to render on; default is the focused one
@@ -216,6 +216,18 @@ to = 4                # the color at the right, as a palette slot
 pale = 0.25           # how far both colors are paled toward the foreground (0-1)
 music = true          # each wave swells with its own band (the bass heavily, the top quickly), and the
                       #   top bands run fine ripples along the edges
+# sink = "..."        # PulseAudio monitor source (auto-detected by default)
+
+[dither]
+size = 1.0            # how big a cell of the dither is (0.5-4); 1 is 8 px on a 4K screen
+dot = 0.7             # how much of its cell a dot fills (0.2-1; 1 = the dots touch)
+reach = 1.0           # how far out the halo goes (0.1-4); 1 is a tenth of the screen's height
+speed = 1.0           # how fast the dots fly on a focus change (0.3-4)
+round = 0.0           # the dots' corners: 0 = squares, 1 = discs
+from = 5              # the color against the window's frame, as a palette slot (-1 = the foreground)
+to = 4                # the color at the fringe, as a palette slot
+music = true          # the dots swell toward filling their cells: the ring against the frame with
+                      #   the bass, each ring out with the next band up, the fringe with the top
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 
 [glitch]

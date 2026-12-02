@@ -36,6 +36,7 @@ const orbs = @import("effects/orbs.zig");
 const memphis = @import("effects/memphis.zig");
 const darkwave = @import("effects/darkwave.zig");
 const skein = @import("effects/skein.zig");
+const dither = @import("effects/dither.zig");
 
 /// Class and title of one mapped window (truncated copies), parallel to
 /// `FrameState.windows` by index.
@@ -122,6 +123,7 @@ pub const Effect = union(enum) {
     memphis: memphis.Context,
     darkwave: darkwave.Context,
     skein: skein.Context,
+    dither: dither.Context,
 
     /// Config section an effect reads its params from. Defaults to the
     /// variant name; the exceptions: starfield and milkdrop intentionally
