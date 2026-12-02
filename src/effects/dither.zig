@@ -37,16 +37,17 @@ const WindowRect = shader_mod.ShaderProgram.WindowRect;
 // `layers` layers, every cell belonging to one of them by a hash of its
 // place. Each layer is the same filter run on a rectangle of its own.
 // At rest the rectangles are all the focused window's, and the layers
-// add up to the one halo. When focus moves, each rectangle sets off for
-// the new window in its own time, at its own pace and along its own arc,
-// drawn as a weight on a spring after a leader that itself eases onto
-// the window, so it starts gently. It is thrown off its line as it
-// leaves, any way at all, and swells or shrinks a little on the way; the
-// quick ones are on springs a little short of fully damped, and run on
-// past the window before they settle. A layer's dots ride with its rectangle, so they
-// really do travel, a couple of dozen loose flights of them strung out
-// and scattered along the way, and knit the halo again where they land.
-// (With `chaos` at 0 they fly straighter, on fully damped springs, and
+// add up to the one halo. When focus moves, every rectangle sets off for
+// the new window at once, at very nearly the one pace but each along its
+// own arc, drawn as a weight on a spring after a leader that itself
+// eases onto the window, so it starts gently. It is thrown off its line
+// as it leaves, any way at all, and swells or shrinks a little on the
+// way, on a spring a little short of fully damped, so it runs on past
+// the window before it settles. A layer's dots ride with its rectangle,
+// so they really do travel: the whole halo lifts off together, scatters,
+// and knits itself again where it lands. (They used to leave one after
+// another and at very different paces, which read as waves of dots.
+// With `chaos` at 0 they fly straighter, on fully damped springs, and
 // settle without overshooting.)
 //
 // What is stepped is how far a rectangle is from the focused window's,
@@ -54,9 +55,7 @@ const WindowRect = shader_mod.ShaderProgram.WindowRect;
 // form of the spring over the frame). So uneven frames cannot pump it, a
 // window that moves or animates while layers are on their way carries
 // them with it, and focus moving again mid-flight just gives them
-// somewhere new to go. Until a layer sets off it stays with the window
-// it was on, so a window sliding away with its workspace keeps its halo
-// until the halo leaves.
+// somewhere new to go.
 //
 // A window that is moved or resized shakes its halo loose. Every layer
 // at rest on it is left where it was, in place and in size, and thrown a
@@ -86,8 +85,6 @@ const WindowRect = shader_mod.ShaderProgram.WindowRect;
 
 /// Layers the halo is dealt into. Must match LAYERS in the shader.
 pub const layers = 24;
-/// Never longer than this between a layer being told to go and its going.
-const max_wait: f32 = 0.5;
 /// Seconds over which a layer setting off is given its throw: at once
 /// would be a jump.
 const throw_secs: f32 = 0.14;
@@ -136,11 +133,6 @@ const Layer = struct {
     lead: Rect = @splat(0),
     /// On the focused window and at rest.
     landed: bool = true,
-    /// Told to go, and still with the window it was on.
-    waiting: bool = false,
-    wait: f32 = 0,
-    home: Rect = @splat(0),
-    home_addr: u64 = 0,
     /// How stiff its spring is, and the velocity it is thrown with as it
     /// sets off, in place and in size: its arc. `fuel` is how many
     /// seconds of that throw it has yet to be given.
@@ -213,10 +205,6 @@ pub const Flight = struct {
         for (windows) |win| {
             if (win.address == 0 or win.w < 1.0 or win.h < 1.0) continue;
             if (win.address == focused) found = win;
-            // A layer yet to leave stays with its window.
-            for (&self.layer) |*l| {
-                if (l.waiting and l.home_addr == win.address) l.home = snapped(win);
-            }
         }
 
         if (found) |win| {
@@ -243,19 +231,9 @@ pub const Flight = struct {
         self.gain = std.math.clamp(self.gain + std.math.sign(want - self.gain) * dt / fade_secs, 0.0, 1.0);
 
         for (&self.layer) |*l| {
-            if (l.waiting) {
-                l.wait -= dt;
-                if (l.wait > 0) continue;
-                // Off: from where it stands, toward the window.
-                l.waiting = false;
-                l.landed = false;
-                inline for (0..4) |k| l.off[k] = l.home[k] - self.target[k];
-                l.lead = l.off;
-                l.vel = @splat(0);
-                l.fuel = throw_secs;
-            }
             if (l.landed) continue;
-            const follow = 1.0 - @exp(-1.3 * l.omega * dt);
+            // The leader closes at the rate the spring dies away at.
+            const follow = 1.0 - @exp(-1.3 * l.omega * l.damping * dt);
             // Its throw, a frame's share of it at a time: the same in
             // all however the frames fall.
             const share = @max(0.0, @min(dt, l.fuel)) / throw_secs;
@@ -286,7 +264,6 @@ pub const Flight = struct {
         const went = @abs(to[0] + 0.5 * to[2] - from[0] - 0.5 * from[2]) + @abs(to[1] + 0.5 * to[3] - from[1] - 0.5 * from[3]) +
             0.5 * (@abs(to[2] - from[2]) + @abs(to[3] - from[3]));
         for (&self.layer) |*l| {
-            if (l.waiting) continue; // on another window still
             if (!l.landed and !l.loose) continue; // flying here: carried with the window
             if (l.landed) {
                 const turn = 2.0 * std.math.pi * r.float(f32);
@@ -307,7 +284,8 @@ pub const Flight = struct {
         }
     }
 
-    /// Focus has moved to the window at `to`: every layer is told to go.
+    /// Focus has moved to the window at `to`: every layer sets off for it,
+    /// all at once.
     fn send(self: *Flight, to: Rect) void {
         const r = self.rng.random();
         const from = self.target;
@@ -319,10 +297,9 @@ pub const Flight = struct {
         // A hop of a few cells is made at once and straight.
         const journey = smoothstep(5.0 * self.pitch, 60.0 * self.pitch, far);
         for (&self.layer) |*l| {
-            if (l.waiting) continue; // still where it was; it will go from there
             if (!l.landed) {
                 // In flight: the same place on the screen, seen from the
-                // new window, and no pause.
+                // new window.
                 inline for (0..4) |k| {
                     l.off[k] += from[k] - to[k];
                     l.lead[k] += from[k] - to[k];
@@ -330,8 +307,11 @@ pub const Flight = struct {
                 continue;
             }
             const wild = @min(1.0, self.chaos);
-            // The wilder, the wider the spread of paces.
-            const omega = self.speed * (6.5 - 1.5 * wild + (5.5 + 5.5 * wild) * r.float(f32));
+            // Each a little short of fully damped, by its own amount, and
+            // as much stiffer as it is looser: so they all die away at
+            // the one rate, and travel and settle together.
+            const damping = 1.0 - wild * (0.08 + 0.3 * r.float(f32));
+            const omega = self.speed * 7.5 / damping;
             // A throw that carries a layer off its line before the spring
             // has it back: a share of the journey sideways, a share along
             // it, and a burst any way at all. The same throw whatever the
@@ -344,16 +324,16 @@ pub const Flight = struct {
             const turn = 2.0 * std.math.pi * r.float(f32);
             const burst = @max(journey, 0.3) * self.speed * 6.5 * std.math.e * self.pitch * (6.0 + 30.0 * r.float(f32)) * self.chaos;
             const swell = @max(journey, 0.3) * omega * self.pitch * 40.0 * self.chaos;
+            // Off: from where it stands, toward the window.
+            var off: Rect = undefined;
+            inline for (0..4) |k| off[k] = from[k] - to[k];
             l.* = .{
-                .landed = true,
-                .waiting = true,
-                .wait = @min(max_wait, journey * (0.26 + 0.1 * wild) * r.float(f32) / self.speed),
-                .home = from,
-                .home_addr = self.target_addr,
+                .landed = false,
+                .off = off,
+                .lead = off,
+                .fuel = throw_secs,
                 .omega = omega,
-                // Loose enough to overshoot, but never so loose that it
-                // is still wobbling two seconds on.
-                .damping = @max(1.0 - wild * (0.08 + 0.3 * r.float(f32)), @min(1.0, 5.0 * self.speed / omega)),
+                .damping = damping,
                 .kick = .{
                     -go[1] * bow + go[0] * along + burst * @cos(turn),
                     go[0] * bow + go[1] * along + burst * @sin(turn),
@@ -369,14 +349,13 @@ pub const Flight = struct {
     pub fn printed(self: *const Flight, k: usize) Printed {
         const l = &self.layer[k];
         const r = self.rect(k);
-        if (l.waiting or l.landed) return .{ .rect = r, .n = .{ count(r[2], self.pitch), count(r[3], self.pitch) } };
+        if (l.landed) return .{ .rect = r, .n = .{ count(r[2], self.pitch), count(r[3], self.pitch) } };
         return registered(self.target, r, self.pitch);
     }
 
     /// Layer `k`'s rectangle as it stands.
     pub fn rect(self: *const Flight, k: usize) Rect {
         const l = &self.layer[k];
-        if (l.waiting) return l.home;
         if (l.landed) return self.target;
         return .{
             self.target[0] + l.off[0],
@@ -388,7 +367,7 @@ pub const Flight = struct {
 
     /// Every layer is on the focused window: the halo is one filter.
     pub fn solo(self: *const Flight) bool {
-        for (self.layer) |l| if (l.waiting or !l.landed) return false;
+        for (self.layer) |l| if (!l.landed) return false;
         return true;
     }
 };
@@ -552,20 +531,37 @@ test "the halo comes up on the focused window without flying there" {
     try expectOn(&flight, win_a);
 }
 
-test "focus moving sends every layer to the new window, each in its own time, and all arrive" {
+test "focus moving sends every layer to the new window at once, and all arrive together" {
     var flight = Flight.init(5, 1.0, 1.0, 1);
     const all = [_]WindowRect{ win_a, win_b, win_c };
     _ = settle(&flight, &all, 0xa, &even);
 
     flight.step(1.0 / 120.0, &all, 0xb);
     try testing.expect(!flight.solo());
-    // A sixth of a second on, some are away and some have yet to leave.
+    // A sixth of a second on, every one of them is well away.
     for (0..20) |_| flight.step(1.0 / 120.0, &all, 0xb);
-    var left: usize = 0;
     for (0..layers) |k| {
-        if (!std.meta.eql(flight.rect(k), rectOf(win_a))) left += 1;
+        const r = flight.rect(k);
+        const gone = @sqrt((r[0] - win_a.x) * (r[0] - win_a.x) + (r[1] - win_a.y) * (r[1] - win_a.y));
+        try testing.expect(gone > 60.0);
     }
-    try testing.expect(left > 4 and left < layers);
+    // And they come in together: from the first landing to the last is
+    // about a third of a second.
+    var first: ?usize = null;
+    var last: usize = 0;
+    for (0..600) |n| {
+        flight.step(1.0 / 120.0, &all, 0xb);
+        var down: usize = 0;
+        for (flight.layer) |l| {
+            if (l.landed) down += 1;
+        }
+        if (down > 0 and first == null) first = n;
+        if (down == layers) {
+            last = n;
+            break;
+        }
+    }
+    try testing.expect(last > 0 and last - first.? < 45);
 
     for ([_]u64{ 0xb, 0xc, 0xa }) |addr| {
         const steps = settle(&flight, &all, addr, &even);
@@ -784,36 +780,14 @@ test "a window that moves while layers are on their way carries them along" {
     var b = win_b;
     _ = settle(&flight, &.{ win_a, b }, 0xa, &even);
     for (0..10) |_| flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb);
-    // One in flight and one yet to leave.
-    var flying: ?usize = null;
-    var waiting: ?usize = null;
-    for (flight.layer, 0..) |l, k| {
-        if (l.waiting and l.wait > 0.02) waiting = k;
-        if (!l.waiting and !l.landed) flying = k;
-    }
-    const was_flying = flight.rect(flying.?);
-    const was_waiting = flight.rect(waiting.?);
+    var before: [layers]Rect = undefined;
+    for (0..layers) |k| before[k] = flight.rect(k);
     const dt: f32 = 1.0 / 2000.0;
     b.x += 300;
     flight.step(dt, &.{ win_a, b }, 0xb);
-    // The one in flight has gone with the window, bar its own motion in
-    // that half millisecond; the one still on the old window has not.
-    try testing.expect(@abs(flight.rect(flying.?)[0] - (was_flying[0] + 300)) < 4.0);
-    try testing.expectEqual(was_waiting, flight.rect(waiting.?));
-}
-
-test "a layer waiting to leave rides with the window it is still on" {
-    var flight = Flight.init(5, 1.0, 1.0, 1);
-    var a = win_a;
-    _ = settle(&flight, &.{ a, win_c }, 0xa, &even);
-    flight.step(1.0 / 120.0, &.{ a, win_c }, 0xc);
-    var waiting: ?usize = null;
-    for (flight.layer, 0..) |l, k| {
-        if (l.waiting and l.wait > 0.05) waiting = k;
-    }
-    a.x -= 50;
-    flight.step(1.0 / 120.0, &.{ a, win_c }, 0xc);
-    try testing.expectEqual(rectOf(a), flight.rect(waiting.?));
+    // Each has gone with the window, bar its own motion in that half
+    // millisecond.
+    for (0..layers) |k| try testing.expect(@abs(flight.rect(k)[0] - (before[k][0] + 300)) < 4.0);
 }
 
 test "with nothing focused the tone sinks to nothing, and rises again when focus returns" {
