@@ -64,14 +64,19 @@ const WindowRect = shader_mod.ShaderProgram.WindowRect;
 // damped, so it overshoots and wobbles in. Two dozen of them doing that
 // out of step is the halo flying apart and gathering again. `chaos`
 // says how much of this there is: at 0 the halo follows the window
-// exactly.
+// exactly. A workspace switch is not the window moving: the whole desk
+// slides as one, and the halo slides with its window.
 //
 // A layer on its way is not printed where its rectangle is to the pixel
 // but on the focused window's own lattice: its rectangle is set to the
 // nearest whole number of that lattice's cells, in place and in size. So
-// its dots are always on cells that the halo has, moving from one to the
-// next as pixels do on a raster screen, and two layers can never print
-// the pattern a pixel or two out of step with each other. (They did, in
+// there is only ever the one lattice, and the shader is given each layer
+// as so many cells along and up it. A layer's dots are always on cells
+// that the halo has, moving from one to the next as pixels do on a
+// raster screen, and two layers can never print the pattern a pixel or
+// two out of step with each other. It is also what makes the filter
+// cheap: a pixel finds its cell and whether it is in the cell's dot
+// once, and only the one pixel in four that is asks the layers anything. (They did, in
 // the last moments of a flight, as each crept onto the window: the halo
 // seemed to echo and wobble.)
 //
@@ -79,8 +84,8 @@ const WindowRect = shader_mod.ShaderProgram.WindowRect;
 // dither's own order, the fringe first; they come back the same way.
 //
 // In music the tone swells, each ring out from the window with its own
-// band: the bass against the frame, the top at the fringe. The cursor
-// swells the tone round itself. Lengths are px, up from the bottom of
+// band: the bass against the frame, the top at the fringe. The halo
+// reaches out toward the cursor where the cursor comes near it. Lengths are px, up from the bottom of
 // the screen.
 
 /// Layers the halo is dealt into. Must match LAYERS in the shader.
@@ -100,8 +105,9 @@ pub fn count(len: f32, pitch: f32) f32 {
     return 2.0 * @max(0.0, @round(0.5 * (len / pitch - 1.0))) + 1.0;
 }
 
-/// A rectangle and the cells across and up it.
-pub const Printed = struct { rect: Rect, n: [2]f32 };
+/// A rectangle set on a window's lattice: where it is, how many cells
+/// along and up from the window that is, and the cells across and up it.
+pub const Printed = struct { rect: Rect, m: [2]f32, n: [2]f32 };
 
 /// `r` set on the lattice of `target`: moved and resized to the nearest
 /// whole number of that lattice's cells, an odd number of them each way.
@@ -111,8 +117,10 @@ pub fn registered(target: Rect, r: Rect, pitch: f32) Printed {
         const cells = count(target[2 + a], pitch);
         const step = target[2 + a] / cells;
         const n = @max(1.0, cells + 2.0 * @round((r[2 + a] - target[2 + a]) / (2.0 * step)));
-        out.rect[a] = target[a] + @round((r[a] - target[a]) / step) * step;
+        const m = @round((r[a] - target[a]) / step);
+        out.rect[a] = target[a] + m * step;
         out.rect[2 + a] = n * step;
+        out.m[a] = m;
         out.n[a] = n;
     }
     return out;
@@ -197,8 +205,9 @@ pub const Flight = struct {
     }
 
     /// Advance by `dt`. `windows` is the strip; `focused` the address of
-    /// the focused window, wherever it is.
-    pub fn step(self: *Flight, dt_in: f32, windows: []const WindowRect, focused: u64) void {
+    /// the focused window, wherever it is; `carried` says the windows are
+    /// being moved by a workspace switch, not moving themselves.
+    pub fn step(self: *Flight, dt_in: f32, windows: []const WindowRect, focused: u64, carried: bool) void {
         const dt = std.math.clamp(dt_in, 0.0, 0.05);
 
         var found: ?WindowRect = null;
@@ -219,7 +228,7 @@ pub const Flight = struct {
                 }
                 self.target_addr = win.address;
                 self.has_target = true;
-            } else if (self.chaos > 0 and !std.meta.eql(to, self.target)) {
+            } else if (self.chaos > 0 and !carried and !std.meta.eql(to, self.target)) {
                 self.shake(to);
             }
             self.target = to;
@@ -268,11 +277,14 @@ pub const Flight = struct {
             if (l.landed) {
                 const turn = 2.0 * std.math.pi * r.float(f32);
                 const far = 0.15 + 0.6 * r.float(f32);
+                const omega = 9.0 + 19.0 * r.float(f32);
                 l.* = .{
                     .landed = false,
                     .loose = true,
-                    .omega = 9.0 + 19.0 * r.float(f32),
-                    .damping = 0.28 + 0.5 * r.float(f32),
+                    .omega = omega,
+                    // Loose enough to wobble, but never so loose that it
+                    // is still at it two seconds on.
+                    .damping = @max(0.28 + 0.5 * r.float(f32), 4.5 / omega),
                     .throw = .{ far * @cos(turn), far * @sin(turn) },
                 };
             }
@@ -349,7 +361,7 @@ pub const Flight = struct {
     pub fn printed(self: *const Flight, k: usize) Printed {
         const l = &self.layer[k];
         const r = self.rect(k);
-        if (l.landed) return .{ .rect = r, .n = .{ count(r[2], self.pitch), count(r[3], self.pitch) } };
+        if (l.landed) return .{ .rect = r, .m = .{ 0, 0 }, .n = .{ count(r[2], self.pitch), count(r[3], self.pitch) } };
         return registered(self.target, r, self.pitch);
     }
 
@@ -376,6 +388,10 @@ pub const Context = struct {
     allocator: std.mem.Allocator,
     music: spectral.Analyzer,
     flight: Flight,
+    /// The workspace switches seen, and how far the last one's slide had
+    /// got a frame ago.
+    switches: u32 = 0,
+    last_slide: f32 = 1.0,
 
     pitch: f32,
     side: f32,
@@ -391,10 +407,12 @@ pub const Context = struct {
     to: f32,
 
     u: Uniforms(.{
-        .rects = "iDitherRects[0]",
-        .counts = "iDitherCounts[0]",
+        .rect = "iDitherRect",
+        .count = "iDitherCount",
+        .cells = "iDitherCells[0]",
         .n = "iDitherLayers",
         .box = "iDitherBox",
+        .hole = "iDitherHole",
         .look = "iDitherLook",
         .ink = "iDitherInk",
         .bands = "iDitherBands[0]",
@@ -439,38 +457,45 @@ pub const Context = struct {
     pub fn update(self: *Context, state: effects.FrameState) void {
         const dt = std.math.clamp(state.dt, 0.0, 0.05);
         _ = self.music.update(dt);
-        self.flight.step(dt, state.windows, state.focused_address);
+        // The frame a switch is first seen, and every frame of its slide.
+        const carried = state.workspace_slide < 1.0 or self.last_slide < 1.0 or state.workspace_switches != self.switches;
+        self.switches = state.workspace_switches;
+        self.last_slide = state.workspace_slide;
+        self.flight.step(dt, state.windows, state.focused_address, carried);
     }
 
     pub fn upload(self: *Context, prog: *const shader_mod.ShaderProgram) void {
         // At rest every layer has the same rectangle, and the shader is
         // given the one.
         const n: usize = if (self.flight.solo()) 1 else layers;
-        var rects: [layers]Rect = undefined;
-        var counts: [layers][2]f32 = undefined;
-        const out = self.reach * (1.0 + 0.65 * self.ragged) + 2.0 * self.pitch;
-        var box = [4]f32{ std.math.floatMax(f32), std.math.floatMax(f32), -std.math.floatMax(f32), -std.math.floatMax(f32) };
+        const target = self.flight.target;
+        var cells: [layers][4]f32 = undefined;
+        // As far as the halo ever reaches, ragged and drawn out toward
+        // the cursor as it may be.
+        const out = self.reach * (1.0 + 0.65 * self.ragged) * 2.5 + 2.0 * self.pitch;
+        // Everything inked is within `box`, and nothing is within
+        // `hole`, which every layer's rectangle covers.
+        const huge = std.math.floatMax(f32);
+        var box = [4]f32{ huge, huge, -huge, -huge };
+        var hole = [4]f32{ -huge, -huge, huge, huge };
         for (0..n) |k| {
             const print = self.flight.printed(k);
             const r = print.rect;
-            rects[k] = r;
-            counts[k] = print.n;
-            box = .{
-                @min(box[0], r[0] - out),
-                @min(box[1], r[1] - out),
-                @max(box[2], r[0] + r[2] + out),
-                @max(box[3], r[1] + r[3] + out),
-            };
+            cells[k] = .{ print.m[0], print.m[1], print.n[0], print.n[1] };
+            box = .{ @min(box[0], r[0] - out), @min(box[1], r[1] - out), @max(box[2], r[0] + r[2] + out), @max(box[3], r[1] + r[3] + out) };
+            hole = .{ @max(hole[0], r[0] + 1.0), @max(hole[1], r[1] + 1.0), @min(hole[2], r[0] + r[2] - 1.0), @min(hole[3], r[1] + r[3] - 1.0) };
         }
         // Nothing to print: an empty box, and the shader does no more
         // than fill the background.
         if (self.flight.gain <= 0) box = .{ 0, 0, -1, -1 };
 
         self.u.use(prog.program);
-        self.u.f4v(.rects, @intCast(n), &rects);
-        self.u.f2v(.counts, @intCast(n), &counts);
+        self.u.f4(.rect, target[0], target[1], target[2], target[3]);
+        self.u.f2(.count, count(target[2], self.pitch), count(target[3], self.pitch));
+        self.u.f4v(.cells, @intCast(n), &cells);
         self.u.int(.n, @intCast(n));
         self.u.f4(.box, box[0], box[1], box[2], box[3]);
+        self.u.f4(.hole, hole[0], hole[1], hole[2], hole[3]);
         self.u.f4(.look, self.pitch, self.side, self.round, self.reach);
         self.u.f3(.ink, self.from, self.to, self.flight.gain);
         self.u.f1v(.bands, 6, &self.music.bands.smooth);
@@ -501,7 +526,7 @@ fn rectOf(win: WindowRect) Rect {
 fn settle(flight: *Flight, windows: []const WindowRect, focused: u64, dts: []const f32) usize {
     var steps: usize = 0;
     while (steps < 4000) : (steps += 1) {
-        flight.step(dts[steps % dts.len], windows, focused);
+        flight.step(dts[steps % dts.len], windows, focused, false);
         if (flight.solo() and flight.gain == 1.0) break;
     }
     return steps;
@@ -523,7 +548,7 @@ test "a lattice has an odd number of cells each way, of very nearly the pitch as
 
 test "the halo comes up on the focused window without flying there" {
     var flight = Flight.init(5, 1.0, 1.0, 1);
-    flight.step(1.0 / 120.0, &.{ win_a, win_b }, 0xa);
+    flight.step(1.0 / 120.0, &.{ win_a, win_b }, 0xa, false);
     try expectOn(&flight, win_a);
     try testing.expect(flight.gain > 0 and flight.gain < 0.1);
     const steps = settle(&flight, &.{ win_a, win_b }, 0xa, &even);
@@ -536,10 +561,10 @@ test "focus moving sends every layer to the new window at once, and all arrive t
     const all = [_]WindowRect{ win_a, win_b, win_c };
     _ = settle(&flight, &all, 0xa, &even);
 
-    flight.step(1.0 / 120.0, &all, 0xb);
+    flight.step(1.0 / 120.0, &all, 0xb, false);
     try testing.expect(!flight.solo());
     // A sixth of a second on, every one of them is well away.
-    for (0..20) |_| flight.step(1.0 / 120.0, &all, 0xb);
+    for (0..20) |_| flight.step(1.0 / 120.0, &all, 0xb, false);
     for (0..layers) |k| {
         const r = flight.rect(k);
         const gone = @sqrt((r[0] - win_a.x) * (r[0] - win_a.x) + (r[1] - win_a.y) * (r[1] - win_a.y));
@@ -550,7 +575,7 @@ test "focus moving sends every layer to the new window at once, and all arrive t
     var first: ?usize = null;
     var last: usize = 0;
     for (0..600) |n| {
-        flight.step(1.0 / 120.0, &all, 0xb);
+        flight.step(1.0 / 120.0, &all, 0xb, false);
         var down: usize = 0;
         for (flight.layer) |l| {
             if (l.landed) down += 1;
@@ -578,7 +603,7 @@ test "a layer in flight stays between the windows it flies between, and never ju
     var flown = false;
     for (0..600) |_| {
         for (0..layers) |k| before[k] = flight.rect(k);
-        flight.step(1.0 / 120.0, &all, 0xb);
+        flight.step(1.0 / 120.0, &all, 0xb, false);
         for (0..layers) |k| {
             const r = flight.rect(k);
             inline for (0..4) |i| try testing.expect(std.math.isFinite(r[i]));
@@ -600,7 +625,7 @@ test "frames of very uneven length land the layers just the same" {
     for ([_]u64{ 0xc, 0xb, 0xa }) |addr| {
         var steps: usize = 0;
         while (steps < 4000) : (steps += 1) {
-            flight.step(uneven[steps % uneven.len], &all, addr);
+            flight.step(uneven[steps % uneven.len], &all, addr, false);
             for (flight.layer) |l| inline for (0..4) |i| {
                 try testing.expect(std.math.isFinite(l.off[i]) and std.math.isFinite(l.vel[i]));
                 try testing.expect(@abs(l.off[i]) < 4000 and @abs(l.vel[i]) < 40000);
@@ -622,7 +647,7 @@ test "focus hopping about faster than the layers can land still ends on the last
         // From an eighth to a third of a second on each window.
         for (0..15 + (n * 7) % 26) |_| {
             for (0..layers) |k| before[k] = flight.rect(k);
-            flight.step(1.0 / 120.0, &all, addr);
+            flight.step(1.0 / 120.0, &all, addr, false);
             // Wherever focus goes, no layer jumps to follow it.
             for (0..layers) |k| {
                 const r = flight.rect(k);
@@ -643,7 +668,7 @@ test "with no chaos a moved or resized window has its halo that very frame" {
         win.y -= 4;
         win.w += if (k % 2 == 0) 21 else -6;
         win.h += 3;
-        flight.step(1.0 / 120.0, &.{win}, 0xa);
+        flight.step(1.0 / 120.0, &.{win}, 0xa, false);
         try expectOn(&flight, win);
     }
 }
@@ -686,7 +711,7 @@ test "a window that is moved or resized shakes its halo loose, and the halo gath
             win.h -= 4;
         }
         for (0..layers) |k| before[k] = flight.rect(k);
-        flight.step(uneven[n % uneven.len], &.{win}, 0xa);
+        flight.step(uneven[n % uneven.len], &.{win}, 0xa, false);
         var lo: f32 = std.math.floatMax(f32);
         var hi: f32 = -std.math.floatMax(f32);
         for (0..layers) |k| {
@@ -715,7 +740,7 @@ test "with no chaos a flight is straight and settles without overshooting" {
     const b = WindowRect{ .x = 2300, .y = 900, .w = 1203, .h = 757, .address = 0xb };
     _ = settle(&flight, &.{ win_a, b }, 0xa, &even);
     for (0..600) |_| {
-        flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb);
+        flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb, false);
         for (0..layers) |k| {
             const r = flight.rect(k);
             try testing.expect(r[0] >= 399.5 and r[0] <= 2300.5);
@@ -733,7 +758,7 @@ test "a wild flight scatters the layers every way, and they still all land" {
     var swelled = false;
     var steps: usize = 0;
     while (steps < 600) : (steps += 1) {
-        flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb);
+        flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb, false);
         // Straight across, so any spread up and down is the throw's.
         var lo: f32 = std.math.floatMax(f32);
         var hi: f32 = -std.math.floatMax(f32);
@@ -764,6 +789,7 @@ test "a layer in flight is printed on the focused window's own lattice" {
             // number of them across, each the window's own size.
             const along = (print.rect[a] - target[a]) / step[a];
             try testing.expect(@abs(along - @round(along)) < 1e-3);
+            try testing.expectEqual(@round(along), print.m[a]);
             try testing.expectEqual(@as(f32, 1), @mod(print.n[a], 2.0));
             try testing.expect(print.n[a] >= 1);
             try testing.expect(@abs(print.rect[2 + a] / print.n[a] - step[a]) < 1e-4);
@@ -775,16 +801,32 @@ test "a layer in flight is printed on the focused window's own lattice" {
     try testing.expectEqual(target, registered(target, .{ 401.9, 898.2, 1205, 754 }, 5).rect);
 }
 
+test "a workspace switch carries the halo with its window, however far" {
+    var flight = Flight.init(5, 1.0, 1.0, 1);
+    var win = win_a;
+    _ = settle(&flight, &.{win}, 0xa, &even);
+    // Slid a screen's width off and back.
+    for (0..120) |n| {
+        win.x += if (n < 60) -64 else 64;
+        flight.step(1.0 / 120.0, &.{win}, 0xa, true);
+        try expectOn(&flight, win);
+    }
+    // And the same move with no switch behind it shakes the halo loose.
+    win.x -= 64;
+    flight.step(1.0 / 120.0, &.{win}, 0xa, false);
+    try testing.expect(!flight.solo());
+}
+
 test "a window that moves while layers are on their way carries them along" {
     var flight = Flight.init(5, 1.0, 1.0, 1);
     var b = win_b;
     _ = settle(&flight, &.{ win_a, b }, 0xa, &even);
-    for (0..10) |_| flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb);
+    for (0..10) |_| flight.step(1.0 / 120.0, &.{ win_a, b }, 0xb, false);
     var before: [layers]Rect = undefined;
     for (0..layers) |k| before[k] = flight.rect(k);
     const dt: f32 = 1.0 / 2000.0;
     b.x += 300;
-    flight.step(dt, &.{ win_a, b }, 0xb);
+    flight.step(dt, &.{ win_a, b }, 0xb, false);
     // Each has gone with the window, bar its own motion in that half
     // millisecond.
     for (0..layers) |k| try testing.expect(@abs(flight.rect(k)[0] - (before[k][0] + 300)) < 4.0);
@@ -797,13 +839,13 @@ test "with nothing focused the tone sinks to nothing, and rises again when focus
 
     // The focused window is no longer on the strip.
     var steps: usize = 0;
-    while (flight.gain > 0 and steps < 1000) : (steps += 1) flight.step(1.0 / 120.0, &.{win_b}, 0xa);
+    while (flight.gain > 0 and steps < 1000) : (steps += 1) flight.step(1.0 / 120.0, &.{win_b}, 0xa, false);
     try testing.expect(steps > 30 and steps < 80);
     try testing.expectEqual(@as(f32, 0), flight.gain);
     // It went out where it was.
     try testing.expectEqual(rectOf(win_a), flight.rect(0));
 
-    flight.step(1.0 / 120.0, &.{win_b}, 0xb);
+    flight.step(1.0 / 120.0, &.{win_b}, 0xb, false);
     try expectOn(&flight, win_b);
     _ = settle(&flight, &.{win_b}, 0xb, &even);
     try testing.expectEqual(@as(f32, 1), flight.gain);
