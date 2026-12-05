@@ -15,10 +15,13 @@
 --                               neighbor workspaces on the same monitor.
 --                               Records joined by \30, fields by \31:
 --                               addr \31 x \31 y \31 w \31 h \31 class
---                               \31 title \31 rel
+--                               \31 title \31 rel \31 pinned
 --                               rel is -1 (previous), 0 (active) or 1
 --                               (next); active records come first so the
---                               32-window cap favors them. wsid and the
+--                               32-window cap favors them. pinned is 1
+--                               for a pinned window, which Hyprland
+--                               keeps in place on every workspace, so it
+--                               never slides. wsid and the
 --                               origin ride with the geometry so workspace
 --                               identity, monitor position and window set
 --                               can never tear apart.
@@ -182,6 +185,7 @@ __hyprglaze.t = hl.timer(function()
                     clean(w.class),
                     clean(w.title),
                     tostring(rel),
+                    w.pinned and "1" or "0",
                 }, FS)
             end
         end

@@ -517,6 +517,8 @@ fn parseRecords(records_payload: []const u8, result: *hypr.VisibleWindows) void 
             const rel = std.fmt.parseInt(i8, rel_s, 10) catch 0;
             win.rel = std.math.clamp(rel, -1, 1);
         }
+        // Absent from an older watcher's records.
+        if (fields.next()) |pin_s| win.pinned = std.mem.eql(u8, pin_s, "1");
 
         result.windows[result.count] = win;
         result.count += 1;
@@ -808,6 +810,21 @@ test "handleLine hg:mgeo parses the header, origin and records" {
     // Wire coordinates stay global; rebasing happens in geometry.zig.
     try std.testing.expectEqual(@as(i32, 3172), snap.windows[0].x);
     try std.testing.expectEqualStrings("kitty", snap.windows[0].className());
+}
+
+test "handleLine hg:mgeo reads a record's pinned flag, and an older record without one" {
+    var ev = scopedEvents("DP-1");
+    handleLine(&ev, "custom>>hg:mgeo:DP-1\x1d3\x1d0\x1d0\x1d" ++
+        "0xa\x1f10\x1f20\x1f300\x1f200\x1ffirefox\x1fPicture-in-Picture\x1f0\x1f1\x1e" ++
+        "0xb\x1f10\x1f20\x1f300\x1f200\x1fkitty\x1ffish\x1f0\x1f0\x1e" ++
+        "0xc\x1f10\x1f20\x1f300\x1f200\x1fkitty\x1ffish\x1f1");
+    var snap: hypr.VisibleWindows = undefined;
+    ev.copySnapshot(&snap);
+    try std.testing.expectEqual(@as(u8, 3), snap.count);
+    try std.testing.expect(snap.windows[0].pinned);
+    try std.testing.expect(!snap.windows[1].pinned);
+    try std.testing.expect(!snap.windows[2].pinned);
+    try std.testing.expectEqual(@as(i8, 1), snap.windows[2].rel);
 }
 
 test "handleLine hg:mgeo for another monitor is ignored entirely" {

@@ -44,6 +44,8 @@ pub const View = struct {
 pub const RawState = struct {
     win: transition.Rect,
     win_address: u64,
+    /// The focused window is pinned, and stays put through a slide.
+    win_pinned: bool = false,
     windows: [max]WindowRect,
     window_count: u8,
     window_info: [max]effects.WindowInfo,
@@ -107,7 +109,8 @@ pub fn captureOutgoing(out: *hypr.VisibleWindows, from: *const hypr.VisibleWindo
     out.* = .{ .workspace_id = from.workspace_id, .origin_x = from.origin_x, .origin_y = from.origin_y };
     const rel: i8 = if (dir > 0) -1 else 1;
     for (from.windows[0..from.count]) |vw| {
-        if (vw.rel != 0) continue;
+        // A pinned window does not leave: it is on the new workspace too.
+        if (vw.rel != 0 or vw.pinned) continue;
         out.windows[out.count] = vw;
         out.windows[out.count].rel = rel;
         out.count += 1;
@@ -130,8 +133,9 @@ const StripBuilder = struct {
         const out = self.count;
         const v = self.view;
         const r = geometry.toGl(vw.x, vw.y, vw.w, vw.h, origin_x, origin_y, v.surf_h, v.scale);
-        self.windows[out] = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h, .address = vw.address };
-        applyOffset(&self.windows[out].x, &self.windows[out].y, v.axis, @as(f32, @floatFromInt(vw.rel)) * v.span);
+        self.windows[out] = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h, .address = vw.address, .pinned = vw.pinned };
+        if (!vw.pinned)
+            applyOffset(&self.windows[out].x, &self.windows[out].y, v.axis, @as(f32, @floatFromInt(vw.rel)) * v.span);
         var info = effects.WindowInfo{};
         const clen: u8 = @intCast(@min(vw.class_len, 64));
         if (clen > 0) @memcpy(info.class[0..clen], vw.class[0..clen]);
@@ -194,6 +198,7 @@ pub fn deriveRawState(
         const wf = b.windows[fi];
         out.win = .{ .x = wf.x, .y = wf.y, .w = wf.w, .h = wf.h };
         out.win_address = wf.address;
+        out.win_pinned = wf.pinned;
         out.focused_class = b.win_info[fi].class;
         out.focused_class_len = b.win_info[fi].class_len;
         out.focused_title = b.win_info[fi].title;
@@ -229,7 +234,8 @@ pub fn follow(
     if (camera) |cam| {
         for (targets, 0..) |t, i| {
             shown[i] = t;
-            applyOffset(&shown[i].x, &shown[i].y, axis, cam);
+            // Hyprland draws a pinned window where it is, slide or not.
+            if (!t.pinned) applyOffset(&shown[i].x, &shown[i].y, axis, cam);
         }
         shown_count.* = n;
         return;
@@ -242,6 +248,7 @@ pub fn follow(
                 s.w += (t.w - s.w) * alpha;
                 s.h += (t.h - s.h) * alpha;
                 s.address = t.address;
+                s.pinned = t.pinned;
             }
             return;
         }
@@ -362,6 +369,39 @@ test "deriveRawState swaps the skipped bucket for the outgoing set" {
     try testing.expectEqual(@as(u64, 0x1), raw.windows[1].address);
     try testing.expectEqual(@as(f32, -1000), raw.windows[1].x);
     try testing.expectEqual(@as(u64, 0x6), raw.windows[2].address);
+}
+
+test "a pinned window stays put through a slide, and only once" {
+    // Hyprland keeps a pinned window (a picture-in-picture) where it is on
+    // every workspace: it is in the set being left and in the new one.
+    var pip = win(0x9, 0, 400, 300, 100, 60);
+    pip.pinned = true;
+    const prev = snapshot(&.{ win(0x1, 0, 0, 0, 10, 10), pip });
+    var outgoing: hypr.VisibleWindows = .{};
+    captureOutgoing(&outgoing, &prev, 1.0);
+    try testing.expectEqual(@as(u8, 1), outgoing.count);
+    try testing.expectEqual(@as(u64, 0x1), outgoing.windows[0].address);
+
+    const now = snapshot(&.{ win(0x5, 0, 0, 0, 10, 10), pip });
+    const raw = deriveRawState(&now, view_h, 0x9, &outgoing, -1);
+    var seen: usize = 0;
+    var at: WindowRect = undefined;
+    for (raw.windows[0..raw.window_count]) |r| {
+        if (r.address == 0x9) {
+            seen += 1;
+            at = r;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
+    try testing.expect(at.pinned and raw.win_pinned);
+
+    // Mid-slide the camera moves everything else, not the pinned window.
+    var shown: [max]WindowRect = undefined;
+    var shown_n: u8 = 0;
+    follow(&shown, &shown_n, raw.windows[0..raw.window_count], -600, .horizontal, false, 1.0);
+    for (shown[0..shown_n], raw.windows[0..raw.window_count]) |sh, r| {
+        if (r.address == 0x9) try testing.expectEqual(r.x, sh.x) else try testing.expectEqual(r.x - 600, sh.x);
+    }
 }
 
 test "captureOutgoing parks on the side opposite the slide direction" {

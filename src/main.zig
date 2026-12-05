@@ -306,6 +306,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     cached_focused_title = raw0.focused_title;
     cached_focused_title_len = raw0.focused_title_len;
     var cached_raw_win = raw0.win;
+    var cached_raw_pinned = raw0.win_pinned;
     var cached_win_address: u64 = raw0.win_address;
 
     // Raw window targets for smoothing
@@ -577,6 +578,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // origin.
                 if (raw.win_address != 0) {
                     cached_raw_win = raw.win;
+                    cached_raw_pinned = raw.win_pinned;
                     cached_focused_class = raw.focused_class;
                     cached_focused_class_len = raw.focused_class_len;
                     cached_focused_title = raw.focused_title;
@@ -612,7 +614,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 raw_focus_win.h += d.h;
             }
             if (camera) |cam| {
-                strip.applyOffset(&raw_focus_win.x, &raw_focus_win.y, slide.axis, cam);
+                if (!cached_raw_pinned) strip.applyOffset(&raw_focus_win.x, &raw_focus_win.y, slide.axis, cam);
             }
             trans.update(time_f64, raw_focus_win, raw_cursor, cached_win_address);
 

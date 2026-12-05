@@ -26,6 +26,9 @@ pub const WindowGeometry = struct {
     /// `strip.captureOutgoing`), since for a multi-step jump that is not
     /// the nearest id.
     rel: i8 = 0,
+    /// Pinned: Hyprland shows it on every workspace at the same place, so
+    /// it never slides with one.
+    pinned: bool = false,
     class: [128]u8 = undefined,
     class_len: u8 = 0,
     title: [128]u8 = undefined,

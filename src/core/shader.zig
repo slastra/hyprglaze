@@ -150,6 +150,8 @@ pub const ShaderProgram = struct {
         w: f32,
         h: f32,
         address: u64 = 0,
+        /// Stays put through a workspace slide (Hyprland's pinned windows).
+        pinned: bool = false,
     };
 
     pub const FrameUniforms = struct {
