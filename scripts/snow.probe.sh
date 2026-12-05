@@ -1,8 +1,8 @@
 # Probe for snow: two windows left out in it until their tops are white,
 # then everything that takes snow off again: a window thrown about (its
-# snow streams off as powder), a cursor flick across a cap, a workspace
-# round-trip (which must take nothing), and a window closing (it drops
-# what it held).
+# snow streams off as powder), a cursor flick across a cap, a window
+# closing (what it held breaks into clumps), and a workspace round-trip
+# (the snow slides off with its window and it comes back bare).
 #
 #   HG_BMODE=2560x1440 scripts/hypr-harness.sh scripts/snow.probe.sh
 #
@@ -59,17 +59,21 @@ sleep 4; grab snow-after-throw "$MON_B"
 for x in 150 350 550 750 950; do move_cursor $((BX + x)) $((BY + 400)) || true; done
 burst snow-flick 2
 
-# Workspace round-trip: both caps come back as they were.
-sleep 2; grab snow-before-away "$MON_B"
-E "hl.dispatch(hl.dsp.focus({ workspace = 12 }))" >/dev/null
-sleep 2; grab snow-away "$MON_B"
-E "hl.dispatch(hl.dsp.focus({ workspace = 11 }))" >/dev/null
-sleep 1.5; grab snow-back "$MON_B"
-
-# A closes: it drops what it held.
+# A closes: what it held breaks into clumps that fall, shedding powder.
 kill "${CLIENT_PIDS[0]}"
 burst snow-close 5
 sleep 4; grab snow-closed "$MON_B"
+
+# Workspace round-trip: B slides off with its snow, following Hyprland's
+# own slide, and comes back bare.
+sleep 2; grab snow-before-away "$MON_B"
+E "hl.dispatch(hl.dsp.focus({ workspace = 12 }))" >/dev/null
+burst snow-sliding 4
+sleep 2; grab snow-away "$MON_B"
+E "hl.dispatch(hl.dsp.focus({ workspace = 11 }))" >/dev/null
+burst snow-returning 4
+sleep 1.5; grab snow-back "$MON_B"
+
 
 echo "  cpu=$(ps -o %cpu= -p $S_PID)%"
 expect "kill -0 $S_PID" "daemon still running"

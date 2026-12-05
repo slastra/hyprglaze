@@ -23,13 +23,24 @@
 //! more particles in the air that fall and land again. A window dragged
 //! through still air has the air rush over its top, so its snow streams
 //! off behind it. A fast cursor is a gust that does the same where it
-//! passes and swirls the flakes. A window that closes drops what it held,
-//! and a window resized out from under its snow drops what lost its
-//! support. Nothing else takes snow away.
+//! passes and swirls the flakes. Nothing else lifts snow.
 //!
-//! A window on another workspace keeps its snow until it comes back. A
-//! workspace switch moves the whole desk, air and all, so it lifts
-//! nothing.
+//! Snow that loses its footing falls as clumps. Snow holds together, so
+//! what creeps off a window's end hangs there until a clump's worth
+//! breaks away; a window that closes, or is resized out from under its
+//! snow, has what it held break into clumps of all sizes. A clump drops
+//! fast, and the air rushing past it is the same air that lifts snow off
+//! a window: it strips powder off the clump as it falls, so a big clump
+//! trails powder and arrives smaller, and a small one crumbles away.
+//!
+//! Only a window on screen carries snow. The daemon hands effects a strip
+//! of windows, the neighboring workspaces parked a screen off to either
+//! side, and on a switch eases the strip across exactly as Hyprland
+//! slides its workspaces. So on a switch the outgoing windows slide off
+//! with their snow, which is gone once they are out of view, and the
+//! incoming ones slide in bare and start to gather it. The slide moves
+//! the whole desk, air and all, so it lifts nothing; the sky and the
+//! ground are the wallpaper's, which Hyprland does not slide.
 //!
 //! Music is in the weather: loudness quickens the wind and thickens the
 //! fall. It never flashes anything.
@@ -115,6 +126,14 @@ pub const Flake = struct {
     /// How quickly it takes to the air (s): a flake at once, a clump of
     /// snow hardly at all.
     tau: f32 = 0.35,
+    /// A clump of fallen snow rather than a flake or powder.
+    clump: bool = false,
+    /// A clump's snow (px²); its size follows from it.
+    mass: f32 = 0,
+    /// What a clump has shed that has not yet made a grain of powder.
+    shed: f32 = 0,
+    /// A clump's own ragged outline.
+    seed: f32 = 0,
     /// Part of the snowfall. A flake off it falls unseen until it comes
     /// round to the top again, which is how the fall thickens and thins
     /// without anything appearing or vanishing in view.
@@ -131,6 +150,10 @@ pub const Cap = struct {
     /// The frame it was last seen, for handing the slot of a long-gone
     /// window to a new one.
     stamp: u64 = 0,
+    /// How long its window has been missing from the window list (s). A
+    /// closing window can leave the list a frame before its close event
+    /// comes, and its snow must still be there to fall.
+    missing: f32 = 0,
     /// x, y (bottom), w, h, as the window is now.
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     /// The top edge at the last step, to catch a flake the edge rose
@@ -147,6 +170,10 @@ pub const Cap = struct {
     /// shelters it.
     open: []f32,
     hmax: f32 = 0,
+    /// Snow crept off each end and still hanging there (px²), and how
+    /// much must gather before it breaks away.
+    edge: [2]f32 = .{ 0, 0 },
+    edge_need: [2]f32 = .{ 0, 0 },
 
     fn top(self: *const Cap) f32 {
         return self.rect[1] + self.rect[3];
@@ -242,7 +269,10 @@ pub const Sim = struct {
     growth: f32,
     /// A near flake's mean fall, for the slant of the snowfall.
     fall_mean: f32,
-    drift_area: f32,
+    /// One grain of powder (px²).
+    powder_area: f32,
+    /// The smallest clump that holds together.
+    clump_min: f32,
     settle_k: f32,
     threshold: f32,
     erode_k: f32,
@@ -323,7 +353,8 @@ pub const Sim = struct {
             .w0 = 30.0 * scale * std.math.clamp(set.wind, -4.0, 4.0),
             .growth = growth,
             .fall_mean = (looks[0].fall[0] + looks[0].fall[1]) * 0.5 * scale,
-            .drift_area = 10.0 * scale * scale,
+            .powder_area = 8.0 * scale * scale,
+            .clump_min = 24.0 * scale * scale,
             .settle_k = growth / deep,
             .threshold = 650.0 * scale,
             .erode_k = 7.0 * scale,
@@ -474,11 +505,14 @@ pub const Sim = struct {
         @memset(cap.owed, 0);
         cap.addr = w.address;
         cap.used = true;
+        cap.missing = 0;
         cap.rect = .{ w.x, w.y, w.w, w.h };
         cap.top_prev = w.y + w.h;
         cap.pos = .{ w.x, w.y };
         cap.vel = .{ 0, 0 };
         @memset(cap.open, 0);
+        cap.edge = .{ 0, 0 };
+        cap.edge_need = .{ self.clumpSize(), self.clumpSize() };
         cap.n = self.colsFor(w.w);
         cap.hmax = 0;
         self.shelter(cap);
@@ -525,76 +559,148 @@ pub const Sim = struct {
     /// The snow a flake brings: about its own size, fluffed up.
     fn flakeArea(self: *const Sim, f: *const Flake) f32 {
         const r = @min(f.r, 3.5 * self.s);
-        return std.math.pi * r * r * 1.5;
+        return std.math.pi * r * r * 1.2;
     }
 
-    /// Lay `area` px² of snow on a cap round x.
-    fn deposit(self: *Sim, cap: *Cap, x: f32, area: f32) void {
-        const i = self.colAt(cap, x) orelse return;
-        const weights = [5]f32{ 1, 2, 3, 2, 1 };
+    /// Lay `area` px² of snow on a cap round x, spread over about
+    /// `radius` either side.
+    fn deposit(self: *Sim, cap: *Cap, x: f32, area: f32, radius: f32) void {
+        const i: isize = @intCast(self.colAt(cap, x) orelse return);
+        const reach: isize = @max(2, @as(isize, @intFromFloat(@ceil(radius / self.cell))));
+        const n: isize = @intCast(cap.n);
+        // A rounded mound (a raised cosine), not a peak.
+        const span: f32 = @floatFromInt(reach + 1);
         var sum: f32 = 0;
-        for (weights, 0..) |wt, k| {
-            const j = @as(isize, @intCast(i)) + @as(isize, @intCast(k)) - 2;
-            if (j >= 0 and j < cap.n) sum += wt;
+        var k: isize = -reach;
+        while (k <= reach) : (k += 1) {
+            const j = i + k;
+            if (j >= 0 and j < n) sum += 0.5 + 0.5 * @cos(std.math.pi * @as(f32, @floatFromInt(k)) / span);
         }
-        for (weights, 0..) |wt, k| {
-            const j = @as(isize, @intCast(i)) + @as(isize, @intCast(k)) - 2;
-            if (j >= 0 and j < cap.n) cap.h[@intCast(j)] += area * wt / sum / self.cell;
+        k = -reach;
+        while (k <= reach) : (k += 1) {
+            const j = i + k;
+            const wt = 0.5 + 0.5 * @cos(std.math.pi * @as(f32, @floatFromInt(k)) / span);
+            if (j >= 0 and j < n) cap.h[@intCast(j)] += area * wt / sum / self.cell;
         }
     }
 
-    const Release = enum { lift, spill };
+    /// How much snow a clump breaking off an end takes: mostly small,
+    /// now and then a big one.
+    fn clumpSize(self: *Sim) f32 {
+        const u = self.rng.random().float(f32);
+        return self.s * self.s * (60.0 + 260.0 * u * u * u);
+    }
 
-    /// Snow taken off a cap at column i becomes particles in the air.
-    fn release(self: *Sim, cap: *Cap, i: usize, area: f32, how: Release, side: f32) void {
+    /// How a grain falls: powder the air lifted drifts on it; a crumb
+    /// shed by a falling clump, or broken off as one breaks away, drops.
+    const Grain = enum { drift, crumb };
+
+    /// A grain of powder at (x, y), leaving with velocity v.
+    fn spawnPowder(self: *Sim, x: f32, y: f32, v: [2]f32, grain: Grain) void {
+        if (self.drift_n >= self.drift.len) return; // the air is full: it is simply gone
+        const s = self.s;
+        const f = &self.drift[self.drift_n];
+        self.drift_n += 1;
+        f.* = .{
+            .p = .{ x, y },
+            .v = v,
+            .r = self.rand(0.9, 1.5) * s * std.math.clamp(self.set.size, 0.3, 3.0),
+            .fall = switch (grain) {
+                .drift => self.rand(30, 70),
+                .crumb => self.rand(90, 380),
+            } * s,
+            .tau = switch (grain) {
+                .drift => 0.25,
+                .crumb => self.rand(0.3, 0.7),
+            },
+            .sway = self.rand(4, 14) * s,
+            .rate = self.rand(1.5, 4.0),
+            .phase = self.rand(0, std.math.tau),
+        };
+    }
+
+    /// A clump of `mass` px² at (x, y), leaving with velocity v.
+    fn spawnClump(self: *Sim, x: f32, y: f32, mass: f32, v: [2]f32) void {
+        if (mass < self.clump_min) {
+            // Too little to hold together: it goes as powder.
+            var m = mass;
+            while (m >= self.powder_area) : (m -= self.powder_area) {
+                self.spawnPowder(x + self.rand(-2, 2) * self.s, y + self.rand(-2, 2) * self.s, .{ v[0] + self.rand(-15, 15) * self.s, v[1] + self.rand(-10, 15) * self.s }, .crumb);
+            }
+            return;
+        }
+        if (self.drift_n >= self.drift.len) return;
+        const s = self.s;
+        const f = &self.drift[self.drift_n];
+        self.drift_n += 1;
+        f.* = .{
+            .p = .{ x, y },
+            .v = v,
+            .clump = true,
+            .mass = mass,
+            .r = @sqrt(mass / std.math.pi),
+            // A clump drops about as a stone would, then the air holds it
+            // to a few hundred px a second.
+            .fall = self.rand(650, 900) * s,
+            .tau = self.rand(0.45, 0.6),
+            .angle = self.rand(0, std.math.tau),
+            .spin = self.rand(-2.5, 2.5),
+            .seed = self.rng.random().float(f32),
+        };
+    }
+
+    /// Snow the air takes off a cap at column i, as powder.
+    fn lift(self: *Sim, cap: *Cap, i: usize, area: f32) void {
         cap.owed[i] += area;
-        while (cap.owed[i] >= self.drift_area) {
-            cap.owed[i] -= self.drift_area;
-            if (self.drift_n >= self.drift.len) {
-                // The air is full: the snow is simply gone.
-                cap.owed[i] = @mod(cap.owed[i], self.drift_area);
-                return;
-            }
-            const f = &self.drift[self.drift_n];
-            self.drift_n += 1;
+        while (cap.owed[i] >= self.powder_area) {
+            cap.owed[i] -= self.powder_area;
             const s = self.s;
-            const x = cap.rect[0] + (@as(f32, @floatFromInt(i)) + self.rand(0, 1)) * self.cell + side;
+            const x = cap.rect[0] + (@as(f32, @floatFromInt(i)) + self.rand(0, 1)) * self.cell;
             const y = cap.top() + self.rand(0, @max(cap.h[i], 1.0));
-            const size = std.math.clamp(self.set.size, 0.3, 3.0);
-            f.* = .{
-                .p = .{ x, y },
-                .sway = self.rand(4, 14) * s,
-                .rate = self.rand(1.5, 4.0),
-                .phase = self.rand(0, std.math.tau),
-            };
-            switch (how) {
-                .lift => {
-                    // Powder, kicked up into the air that lifted it and
-                    // carried off on it.
-                    const air = self.airAt(x, y);
-                    f.r = self.rand(1.0, 1.7) * s * size;
-                    f.fall = self.rand(40, 90) * s;
-                    f.tau = 0.3;
-                    f.v = .{ air[0] + self.rand(-30, 30) * s, air[1] + self.rand(30, 110) * s };
-                },
-                .spill => {
-                    // A clump that lost its footing: it leaves with the
-                    // window it was on and drops, heavy enough that the
-                    // air barely turns it.
-                    f.r = self.rand(1.4, 2.4) * s * size;
-                    f.fall = self.rand(260, 520) * s;
-                    f.tau = self.rand(0.5, 1.1);
-                    f.v = .{ cap.vel[0] + self.rand(-25, 25) * s, @min(cap.vel[1], 0.0) + self.rand(-30, 10) * s };
-                },
+            // Kicked up into the air that lifted it and carried off on it.
+            const air = self.airAt(x, y);
+            self.spawnPowder(x, y, .{ air[0] + self.rand(-30, 30) * s, air[1] + self.rand(30, 110) * s }, .drift);
+        }
+    }
+
+    /// Columns first..last of a cap (heights in `h`, laid out as the cap
+    /// is now) lose their footing: the snow breaks into clumps a few
+    /// columns wide, and a little of it into powder.
+    fn breakOff(self: *Sim, cap: *Cap, h: []const f32, first: usize, last: usize) void {
+        const s = self.s;
+        var j = first;
+        while (j <= last) {
+            // Mostly small pieces, now and then a big slab.
+            const u = self.rng.random().float(f32);
+            const wide: usize = @max(1, @as(usize, @intFromFloat(@round((6.0 + 52.0 * u * u) * s / self.cell))));
+            const end = @min(last + 1, j + wide);
+            var m: f32 = 0;
+            for (h[j..end]) |v| m += v;
+            m *= self.cell;
+            if (m > 0) {
+                const mid = (@as(f32, @floatFromInt(j)) + @as(f32, @floatFromInt(end))) * 0.5;
+                const x = cap.rect[0] + mid * self.cell;
+                const deep = m / (@as(f32, @floatFromInt(end - j)) * self.cell);
+                const y = cap.top() + deep * 0.5;
+                const v = [2]f32{ cap.vel[0] + self.rand(-20, 20) * s, @min(cap.vel[1], 0.0) + self.rand(-25, 10) * s };
+                // The break is not clean: some of it crumbles, and the
+                // crumbs drop each at its own pace, a puff round the clump.
+                const fines = m * self.rand(0.05, 0.12);
+                self.spawnClump(x, y, m - fines, v);
+                var k = fines;
+                while (k >= self.powder_area) : (k -= self.powder_area) {
+                    const px = cap.rect[0] + (@as(f32, @floatFromInt(j)) + self.rand(0, @floatFromInt(end - j))) * self.cell;
+                    self.spawnPowder(px, cap.top() + self.rand(0, deep), .{ v[0] + self.rand(-30, 30) * s, v[1] - self.rand(0, 120) * s }, .crumb);
+                }
             }
+            j = end;
         }
     }
 
     fn spillAll(self: *Sim, cap: *Cap) void {
-        for (0..cap.n) |i| {
-            if (cap.h[i] > 0) self.release(cap, i, cap.h[i] * self.cell, .spill, 0);
-            cap.h[i] = 0;
-        }
+        if (cap.n > 0) self.breakOff(cap, cap.h[0..cap.n], 0, cap.n - 1);
+        @memset(cap.h[0..cap.n], 0);
+        cap.edge = .{ 0, 0 };
     }
 
     /// The window under a cap was resized so its left edge went by `dx`
@@ -606,13 +712,18 @@ pub const Sim = struct {
         const tmp = self.scratch;
         @memcpy(tmp[0..old_n], cap.h[0..old_n]);
         // Old column j lands at j - sh; whatever lands outside [0, n_new)
-        // falls from where it was.
-        for (0..old_n) |j| {
-            const at = @as(f32, @floatFromInt(j)) - sh;
-            if (tmp[j] > 0 and (at < -0.5 or at > @as(f32, @floatFromInt(n_new)) - 0.5)) {
-                // The cap's rect is still the old one, so column j is
-                // where this snow is.
-                self.release(cap, j, tmp[j] * self.cell, .spill, 0);
+        // falls from where it was, which is where the cap's rect (still
+        // the old one) puts it.
+        var off_run: ?usize = null;
+        for (0..old_n + 1) |j| {
+            const off = j < old_n and blk: {
+                const at = @as(f32, @floatFromInt(j)) - sh;
+                break :blk at < -0.5 or at > @as(f32, @floatFromInt(n_new)) - 0.5;
+            };
+            if (off and off_run == null) off_run = j;
+            if (!off and off_run != null) {
+                self.breakOff(cap, tmp[0..old_n], off_run.?, j - 1);
+                off_run = null;
             }
         }
         for (0..n_new) |i| {
@@ -698,8 +809,21 @@ pub const Sim = struct {
             hmax = @max(hmax, v);
         }
         if (open_ends) {
-            if (flux[0] < 0) self.release(cap, 0, -flux[0] * self.cell, .spill, -self.cell * 0.5);
-            if (flux[n] > 0) self.release(cap, n - 1, flux[n] * self.cell, .spill, self.cell * 0.5);
+            // What runs off an end hangs there until a clump's worth
+            // breaks away.
+            if (flux[0] < 0) cap.edge[0] += -flux[0] * self.cell;
+            if (flux[n] > 0) cap.edge[1] += flux[n] * self.cell;
+            for (0..2) |side| {
+                if (cap.edge[side] < cap.edge_need[side]) continue;
+                const m = cap.edge[side];
+                const r = @sqrt(m / std.math.pi);
+                const x = if (side == 0) cap.rect[0] - r * 0.6 else cap.rect[0] + cap.rect[2] + r * 0.6;
+                const hend = if (side == 0) cap.h[0] else cap.h[n - 1];
+                const s = self.s;
+                self.spawnClump(x, cap.top() + hend * 0.5 + r * 0.3, m, .{ cap.vel[0] + (if (side == 0) -self.rand(5, 25) else self.rand(5, 25)) * s, @min(cap.vel[1], 0.0) - self.rand(0, 20) * s });
+                cap.edge[side] = 0;
+                cap.edge_need[side] = self.clumpSize();
+            }
         }
         cap.hmax = hmax;
     }
@@ -720,7 +844,7 @@ pub const Sim = struct {
             if (q <= 0) continue;
             const dh = @min(cap.h[i], self.erode_k * @min(q, 8.0) * dt);
             cap.h[i] -= dh;
-            self.release(cap, i, dh * self.cell, .lift, 0);
+            self.lift(cap, i, dh * self.cell);
         }
     }
 
@@ -756,6 +880,40 @@ pub const Sim = struct {
         f.angle = @mod(f.angle + f.spin * dt, std.math.tau);
     }
 
+    /// The air rushing past a falling clump strips powder off it, by the
+    /// same rule as off a window. Returns true once it has crumbled away.
+    fn shedClump(self: *Sim, f: *Flake, dt: f32, t2: f32) bool {
+        const air = self.airAt(f.p[0], f.p[1]);
+        const rx = air[0] - f.v[0];
+        const ry = air[1] - f.v[1];
+        const q = (rx * rx + ry * ry) / t2 - 1.0;
+        if (q > 0) {
+            const dm = @min(f.mass, self.erode_k * @min(q, 8.0) * dt * 2.0 * f.r);
+            f.mass -= dm;
+            f.shed += dm;
+        }
+        const crumbled = f.mass < self.clump_min * 0.5;
+        if (crumbled) {
+            f.shed += f.mass;
+            f.mass = 0;
+        }
+        // Copied out: spawning may not move the clump, but keep clear of it.
+        const p = f.p;
+        const v = f.v;
+        const r = f.r;
+        const s = self.s;
+        while (f.shed >= self.powder_area) {
+            f.shed -= self.powder_area;
+            // From the clump's skin, mostly its upper side, which the
+            // rushing air scours; it slows at once and is left behind.
+            const a = self.rand(0.15, std.math.pi - 0.15);
+            const at = [2]f32{ p[0] + @cos(a) * r, p[1] + @sin(a) * r * 0.8 };
+            self.spawnPowder(at[0], at[1], .{ v[0] * 0.35 + self.rand(-35, 35) * s, v[1] * 0.35 + self.rand(-20, 30) * s }, .drift);
+        }
+        f.r = @sqrt(f.mass / std.math.pi);
+        return crumbled;
+    }
+
     fn stepOnce(self: *Sim, dt: f32) void {
         self.t += dt;
         const gain = 1.0 + 2.5 * self.loud;
@@ -784,7 +942,7 @@ pub const Sim = struct {
             if (f.p[0] > self.w + margin) f.p[0] -= self.w + 2 * margin;
             if (layer == .near and f.shown) {
                 if (self.landing(f.p[0], y0, f.p[1])) |cap| {
-                    self.deposit(cap, f.p[0], self.flakeArea(f));
+                    self.deposit(cap, f.p[0], self.flakeArea(f), 4.0 * self.cell);
                     self.respawn(f, layer);
                     continue;
                 }
@@ -793,14 +951,19 @@ pub const Sim = struct {
         }
 
         var i: usize = 0;
+        const t2 = self.threshold * self.threshold;
         while (i < self.drift_n) {
             const f = &self.drift[i];
             const y0 = f.p[1];
             self.moveFlake(f, dt, 1.0, true);
             var gone = f.p[1] < -margin or f.p[0] < -margin or f.p[0] > self.w + margin;
+            if (!gone and f.clump) gone = self.shedClump(f, dt, t2);
             if (!gone) {
                 if (self.landing(f.p[0], y0, f.p[1])) |cap| {
-                    self.deposit(cap, f.p[0], self.drift_area);
+                    if (f.clump)
+                        self.deposit(cap, f.p[0], f.mass, 1.5 * f.r)
+                    else
+                        self.deposit(cap, f.p[0], self.powder_area, 3.0 * self.cell);
                     gone = true;
                 }
             }
@@ -852,7 +1015,24 @@ pub const Sim = struct {
         for (self.caps) |*cap| cap.seen = false;
         for (in.windows[0..@min(in.windows.len, max_windows)]) |w| {
             if (w.address == 0 or w.w < 1 or w.h < 1) continue;
+            // Parked on a neighboring workspace, or slid out of view.
+            if (w.x + w.w <= 0 or w.x >= self.w or w.y + w.h <= 0 or w.y >= self.h) continue;
             self.track(w, dt, in.carried);
+        }
+        // A window out of view has no snow; back in view it starts bare.
+        // One missing from the list altogether keeps it a moment, unseen,
+        // in case it is closing.
+        for (self.caps) |*cap| {
+            if (!cap.used) continue;
+            if (cap.seen) {
+                cap.missing = 0;
+                continue;
+            }
+            const listed = for (in.windows) |w| {
+                if (w.address == cap.addr) break true;
+            } else false;
+            cap.missing += dt;
+            if (listed or cap.missing > 0.5) cap.used = false;
         }
 
         // The cursor's velocity, eased; a warp is not a gust.
@@ -917,8 +1097,8 @@ pub const Sim = struct {
             if (n >= out.len) break;
             out[n] = .{
                 .pos_vel = .{ f.p[0], f.p[1], f.v[0], f.v[1] },
-                .look = .{ f.r, 0, 0, 0 },
-                .tint = .{ 1, 0, 0, 0 },
+                .look = if (f.clump) .{ f.r, 2, f.angle, f.spin } else .{ f.r, 0, 0, 0 },
+                .tint = if (f.clump) .{ 1, 0, f.seed, 0 } else .{ 0.85, 0, 0, 0 },
             };
             n += 1;
         }
@@ -936,18 +1116,18 @@ const flake_vert: [*:0]const u8 =
     \\#version 300 es
     \\layout(location = 0) in vec2 aCorner;
     \\layout(location = 1) in vec4 aPosVel;
-    \\layout(location = 2) in vec4 aLook;   // radius, crystal, angle, spin
-    \\layout(location = 3) in vec4 aTint;   // alpha, depth
+    \\layout(location = 2) in vec4 aLook;   // radius, kind (0 grain, 1 crystal, 2 clump), angle, spin
+    \\layout(location = 3) in vec4 aTint;   // alpha, depth, a clump's seed
     \\uniform vec2 uRes;
     \\uniform float uLead;                  // seconds from the last step (<= 0)
     \\out vec2 vP;
     \\flat out vec3 vLook;
-    \\flat out vec2 vTint;
+    \\flat out vec3 vTint;
     \\void main() {
-    \\    float ext = aLook.x + 2.0;
+    \\    float ext = aLook.x * (aLook.y > 1.5 ? 1.35 : 1.0) + 2.0;
     \\    vP = aCorner * ext;
     \\    vLook = vec3(aLook.x, aLook.y, aLook.z + aLook.w * uLead);
-    \\    vTint = aTint.xy;
+    \\    vTint = aTint.xyz;
     \\    vec2 at = aPosVel.xy + aPosVel.zw * uLead;
     \\    gl_Position = vec4((at + vP) / uRes * 2.0 - 1.0, 0.0, 1.0);
     \\}
@@ -960,9 +1140,11 @@ const flake_frag: [*:0]const u8 =
     \\precision highp float;
     \\in vec2 vP;
     \\flat in vec3 vLook;
-    \\flat in vec2 vTint;
+    \\flat in vec3 vTint;
     \\uniform vec3 uInk;
     \\uniform vec3 uFar;
+    \\uniform vec3 uFill;
+    \\uniform vec3 uCrust;
     \\out vec4 fragColor;
     \\float seg(vec2 p, vec2 a, vec2 b) {
     \\    vec2 pa = p - a, ba = b - a;
@@ -972,6 +1154,21 @@ const flake_frag: [*:0]const u8 =
     \\void main() {
     \\    float R = vLook.x;
     \\    float a;
+    \\    if (vLook.y > 1.5) {
+    \\        // A clump: the lying snow's own flat fill and lit crust, in a
+    \\        // lumpy outline of its own that tumbles as it falls.
+    \\        float sd = vTint.z * 6.2831853;
+    \\        float th = atan(vP.y, vP.x) - vLook.z;
+    \\        float r = R * (1.0 + 0.15 * sin(3.0 * th + sd) + 0.08 * sin(5.0 * th + sd * 3.0)
+    \\                       + 0.05 * sin(7.0 * th + sd * 7.0));
+    \\        float d = length(vP) - r;
+    \\        a = clamp(0.5 - d, 0.0, 1.0);
+    \\        float up = vP.y / max(length(vP), 1e-3);
+    \\        float crust = clamp(d + 2.0, 0.0, 1.0) * smoothstep(0.0, 0.5, up);
+    \\        a *= vTint.x;
+    \\        fragColor = vec4(mix(uFill, uCrust, crust) * a, a);
+    \\        return;
+    \\    }
     \\    if (vLook.y < 0.5) {
     \\        // Below a pixel across, a grain is drawn as a pixel's worth
     \\        // of its coverage.
@@ -1109,7 +1306,7 @@ pub const Context = struct {
     tex: c.GLuint = 0,
     fbo: c.GLuint = 0,
 
-    fu: Uniforms(.{ .res = "uRes", .lead = "uLead", .ink = "uInk", .far = "uFar" }) = .{},
+    fu: Uniforms(.{ .res = "uRes", .lead = "uLead", .ink = "uInk", .far = "uFar", .fill = "uFill", .crust = "uCrust" }) = .{},
     cu: Uniforms(.{ .res = "uRes", .heights = "uHeights", .fill = "uFill", .crust = "uCrust" }) = .{},
     mu: Uniforms(.{ .snow = "iSnow", .ink = "iSnowInk" }) = .{},
 
@@ -1334,6 +1531,8 @@ pub const Context = struct {
         self.fu.f1(.lead, self.sim.owed - step);
         self.fu.f3(.ink, self.ink[0], self.ink[1], self.ink[2]);
         self.fu.f3(.far, self.far[0], self.far[1], self.far[2]);
+        self.fu.f3(.fill, self.fill[0], self.fill[1], self.fill[2]);
+        self.fu.f3(.crust, self.crust[0], self.crust[1], self.crust[2]);
 
         // Far and mid flakes, then the lying snow, then the near flakes
         // and the powder in front of it.
@@ -1494,15 +1693,36 @@ test "a fast drag strips the snow off as powder" {
     try testing.expect(sim.drift_n > 0);
 }
 
-test "a window away on another workspace keeps its snow" {
+test "a workspace switch: the outgoing window slides off with its snow, the incoming one arrives bare" {
     const sim = try testSim(.{ .rate = 10 });
     defer sim.deinit();
-    run(sim, 20, 1.0 / 60.0, &.{ win_a, win_b });
-    const before = capOf(sim, 0xb).?.mass(sim.cell);
-    _ = sim.frame(.{ .dt = 1.0 / 60.0, .windows = &.{}, .carried = true });
-    run(sim, 5, 1.0 / 60.0, &.{});
-    _ = sim.frame(.{ .dt = 1.0 / 60.0, .windows = &.{ win_a, win_b }, .carried = true });
-    try testing.expectApproxEqRel(before, capOf(sim, 0xb).?.mass(sim.cell), 0.05);
+    // B is parked on the next workspace, a screen to the right.
+    var a = win_a;
+    var b = win_b;
+    b.x += sim.w;
+    run(sim, 20, 1.0 / 60.0, &.{ a, b });
+    try testing.expect(capOf(sim, 0xa).?.mass(sim.cell) > 0);
+    try testing.expect(capOf(sim, 0xb) == null);
+    // The slide: the whole strip moves left by a screen.
+    const before = capOf(sim, 0xa).?.mass(sim.cell);
+    var moved: f32 = 0;
+    while (moved < sim.w) {
+        const d = @min(sim.w / 24.0, sim.w - moved);
+        moved += d;
+        a.x -= d;
+        b.x -= d;
+        _ = sim.frame(.{ .dt = 1.0 / 60.0, .windows = &.{ a, b }, .carried = true });
+        // Nothing is lifted on the way, however fast the desk moves.
+        if (capOf(sim, 0xa)) |cap| try testing.expect(cap.mass(sim.cell) > before * 0.9);
+    }
+    try testing.expect(capOf(sim, 0xa) == null);
+    const arrived = capOf(sim, 0xb).?;
+    try testing.expect(arrived.mass(sim.cell) < before * 0.1);
+    // And coming back, A is bare.
+    a.x += sim.w;
+    b.x += sim.w;
+    _ = sim.frame(.{ .dt = 1.0 / 60.0, .windows = &.{ a, b }, .carried = true });
+    try testing.expect(capOf(sim, 0xa).?.mass(sim.cell) < before * 0.05);
 }
 
 test "a window narrowed from the right drops what overhangs" {
@@ -1552,3 +1772,21 @@ test "a window shelters what is under it, on the wind's slant" {
     try testing.expectEqual(@as(f32, 0), low.open[sim.colAt(low, 1700).?]);
 }
 
+
+test "a window that leaves the list a frame before its close event still drops its snow" {
+    const sim = try testSim(.{ .rate = 10 });
+    defer sim.deinit();
+    run(sim, 20, 1.0 / 60.0, &.{win_a});
+    const m = capOf(sim, 0xa).?.mass(sim.cell);
+    try testing.expect(m > 0);
+    sim.drift_n = 0;
+    _ = sim.frame(.{ .dt = 1.0 / 60.0, .windows = &.{} });
+    try testing.expectEqual(@as(usize, 0), sim.drift_n);
+    _ = sim.frame(.{ .dt = 1.0 / 60.0, .windows = &.{}, .closed = &.{0xa} });
+    var fell: f32 = 0;
+    for (sim.drift[0..sim.drift_n]) |f| fell += if (f.clump) f.mass else sim.powder_area;
+    try testing.expect(fell > m * 0.8);
+    var clumps: usize = 0;
+    for (sim.drift[0..sim.drift_n]) |f| clumps += @intFromBool(f.clump);
+    try testing.expect(clumps > 10);
+}
