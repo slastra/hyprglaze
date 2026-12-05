@@ -155,6 +155,41 @@ pub const SocketPath = struct {
 /// Hyprland's animation config as `j/animations` reports it, both halves
 /// the daemon mirrors. A half is null when the reply lacks the node it is
 /// read from.
+/// How Hyprland draws a window's outline, in layout px. The border lies
+/// outside the window, and its outer corners are rounded by rounding +
+/// border (rounding 0 keeps square corners).
+pub const Decoration = struct {
+    rounding: f32 = 0,
+    /// 2 is a circle; higher is squarer (a superellipse).
+    power: f32 = 2,
+    border: f32 = 0,
+};
+
+/// The number in a `j/getoption` reply: its "int" or its "float".
+fn parseOptionNumber(allocator: std.mem.Allocator, response: []const u8) ?f32 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("int")) |v| {
+        if (v == .integer) return @floatFromInt(v.integer);
+    }
+    if (parsed.value.object.get("float")) |v| {
+        switch (v) {
+            .float => return @floatCast(v.float),
+            .integer => return @floatFromInt(v.integer),
+            else => {},
+        }
+    }
+    return null;
+}
+
+test "parseOptionNumber reads getoption's int and float replies" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(?f32, 8), parseOptionNumber(a, "{\"option\":\"decoration:rounding\",\"int\":8,\"set\":true}"));
+    try std.testing.expectEqual(@as(?f32, 2), parseOptionNumber(a, "{\"option\":\"decoration:rounding_power\",\"float\":2.000000,\"set\":false}"));
+    try std.testing.expectEqual(@as(?f32, null), parseOptionNumber(a, "no such option"));
+}
+
 pub const Animations = struct {
     workspace: ?WorkspaceAnim,
     window: ?window_anim.Anim,
@@ -247,6 +282,25 @@ pub const HyprIpc = struct {
     /// The workspace and window animations Hyprland is configured with, so
     /// workspace slides and window moves can mirror the compositor's own
     /// (direction, duration, easing). One `j/animations` query covers both.
+    /// Window corner rounding and border width (layout px), from
+    /// `decoration:rounding`, `decoration:rounding_power` and
+    /// `general:border_size`. An option that cannot be read keeps its
+    /// default.
+    pub fn decoration(self: *const HyprIpc, allocator: std.mem.Allocator) Decoration {
+        var d = Decoration{};
+        var buf: [1024]u8 = undefined;
+        if (self.query("j/getoption decoration:rounding", &buf)) |r| {
+            if (parseOptionNumber(allocator, r)) |v| d.rounding = v;
+        } else |_| {}
+        if (self.query("j/getoption decoration:rounding_power", &buf)) |r| {
+            if (parseOptionNumber(allocator, r)) |v| d.power = v;
+        } else |_| {}
+        if (self.query("j/getoption general:border_size", &buf)) |r| {
+            if (parseOptionNumber(allocator, r)) |v| d.border = v;
+        } else |_| {}
+        return d;
+    }
+
     pub fn animations(self: *const HyprIpc, allocator: std.mem.Allocator) !Animations {
         var buf: [16384]u8 = undefined;
         const response = try self.query("j/animations", &buf);

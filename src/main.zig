@@ -128,6 +128,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // compositor's move curve toward them. Refreshed on Hyprland config
     // reloads; config overrides applied on top.
     var detected = detectAnimations(&ipc, allocator, .{ .workspace = null, .window = null });
+    // And how it draws a window's outline, for effects that sit on it.
+    var deco = ipc.decoration(allocator);
 
     // Subscribe to Hyprland's event stream so focus / lifecycle / workspace
     // changes are instant rather than detected via the every-100ms poll.
@@ -508,6 +510,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (dirty.config) {
                     // The reload may have changed the animations.
                     detected = detectAnimations(&ipc, allocator, detected);
+                    deco = ipc.decoration(allocator);
                     configureSlide(&slide, detected.workspace, &cfg);
                     configureWindowAnim(&win_anims, detected.window, &cfg);
                 }
@@ -649,6 +652,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 .workspace_slide = slide.progress(present_time),
                 .workspace_switches = workspace_switches,
                 .closed_windows = events.drainClosed(&closed_tail, &closed_buf),
+                .window_border = deco.border * r.scale,
+                .window_round = if (deco.rounding > 0) (deco.rounding + deco.border) * r.scale else 0,
+                .window_round_power = deco.power,
             });
             r.fx().upload(&r.prog);
 

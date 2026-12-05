@@ -79,6 +79,13 @@ pub const FrameState = struct {
     /// Absence from `windows` alone is ambiguous: a window on another
     /// workspace is also absent.
     closed_windows: []const u64 = &.{},
+    /// Hyprland's window outline in this surface's px: the border's width
+    /// (it lies outside the window rect), the radius of its outer corners
+    /// (0 = square), and how round they are (2 = a circle, higher is
+    /// squarer).
+    window_border: f32 = 0,
+    window_round: f32 = 0,
+    window_round_power: f32 = 2,
 };
 
 /// The active desktop effect. Method contract for every variant Context:
