@@ -1,7 +1,13 @@
 //! snow: snow falling past your windows and lying on them.
 //!
-//! What falls is three depths of flakes. The two far ones only drift
-//! across the sky; the near one is what lands. A near flake carried by
+//! What falls is four depths of flakes, seen as a lens would focus on
+//! them. The two far ones only drift across the sky, softer the further
+//! off they are; the near one, in focus, is what lands; and nearest the
+//! eye a few big flakes drift by out of focus, as soft discs.
+//!
+//! The windows are lit, and light the snow round them: each throws a soft
+//! glow of the theme's warm color, a little more from the focused one,
+//! and the snow on and about it takes the warmth. A near flake carried by
 //! the air onto the top of a window, or onto the bottom of the screen,
 //! becomes part of the snow lying there.
 //!
@@ -97,7 +103,7 @@ const repose: f32 = 0.85;
 /// Snow's friction on a window, as a share of its weight.
 const snow_friction: f32 = 0.5;
 
-pub const Layer = enum(u2) { near, mid, far, drift };
+pub const Layer = enum(u2) { near, mid, far, front };
 
 /// How a depth of flakes looks and moves, in px at 4K.
 const LayerLook = struct {
@@ -113,12 +119,18 @@ const LayerLook = struct {
     alpha: f32,
     /// 0 = drawn in the snow's color, 1 = in the distance's.
     depth: f32,
+    /// Out of focus by this much: px of blur at 4K, plus a share of the
+    /// flake's own radius.
+    blur: f32 = 0,
+    blur_frac: f32 = 0,
 };
 
-const looks = [3]LayerLook{
+const looks = [4]LayerLook{
     .{ .count = 520, .r = .{ 2.0, 3.6 }, .fall = .{ 75, 125 }, .sway = .{ 14, 36 }, .rate = .{ 1.6, 4.2 }, .parallax = 1.0, .alpha = 1.0, .depth = 0.0 },
-    .{ .count = 700, .r = .{ 1.3, 2.1 }, .fall = .{ 42, 66 }, .sway = .{ 8, 20 }, .rate = .{ 1.2, 3.0 }, .parallax = 0.6, .alpha = 0.75, .depth = 0.45 },
-    .{ .count = 1300, .r = .{ 0.8, 1.3 }, .fall = .{ 22, 38 }, .sway = .{ 4, 12 }, .rate = .{ 0.8, 2.2 }, .parallax = 0.35, .alpha = 0.55, .depth = 0.85 },
+    .{ .count = 700, .r = .{ 1.3, 2.1 }, .fall = .{ 42, 66 }, .sway = .{ 8, 20 }, .rate = .{ 1.2, 3.0 }, .parallax = 0.6, .alpha = 0.75, .depth = 0.45, .blur = 0.6 },
+    .{ .count = 1300, .r = .{ 0.8, 1.3 }, .fall = .{ 22, 38 }, .sway = .{ 4, 12 }, .rate = .{ 0.8, 2.2 }, .parallax = 0.35, .alpha = 0.55, .depth = 0.85, .blur = 1.1 },
+    // Nearest the eye, far out of focus: few, big and faint.
+    .{ .count = 18, .r = .{ 16, 42 }, .fall = .{ 150, 260 }, .sway = .{ 30, 70 }, .rate = .{ 0.6, 1.6 }, .parallax = 1.8, .alpha = 0.3, .depth = 0.0, .blur = 2.0, .blur_frac = 0.55 },
 };
 
 /// A big flat crystal falls slower than a grain, and turns as it goes.
@@ -211,6 +223,8 @@ pub const Settings = struct {
     rate: f32 = 1.0,
     size: f32 = 1.0,
     crystals: f32 = 0.3,
+    /// How many out-of-focus flakes drift by nearest the eye.
+    bokeh: f32 = 1.0,
     seed: u64 = 0x5_0E5_F1A,
 };
 
@@ -255,8 +269,9 @@ pub const Sim = struct {
     owed: f32 = 0,
 
     flakes: []Flake,
-    /// near is [0, ends[0]), mid [ends[0], ends[1]), far [ends[1], len).
-    ends: [2]usize,
+    /// near is [0, ends[0]), mid [ends[0], ends[1]), far [ends[1],
+    /// ends[2]), front [ends[2], len).
+    ends: [3]usize,
     drift: []Flake,
     drift_n: usize = 0,
 
@@ -320,10 +335,12 @@ pub const Sim = struct {
         const cell = @max(2.0, @round(4.0 * scale));
         const area = w * h / (3840.0 * 2160.0);
 
-        var counts: [3]usize = undefined;
+        var counts: [4]usize = undefined;
         var total: usize = 0;
         for (looks, 0..) |l, i| {
-            counts[i] = @intFromFloat(@max(8.0, @round(l.count * area * std.math.clamp(set.amount, 0.0, 4.0))));
+            const want = if (i == @intFromEnum(Layer.front)) std.math.clamp(set.bokeh, 0.0, 4.0) else std.math.clamp(set.amount, 0.0, 4.0);
+            const floor: f32 = if (i == @intFromEnum(Layer.front)) 0 else 8;
+            counts[i] = @intFromFloat(@max(floor, @round(l.count * area * want)));
             total += counts[i];
         }
         const flakes = try allocator.alloc(Flake, total);
@@ -373,7 +390,7 @@ pub const Sim = struct {
             .cell = cell,
             .set = set,
             .flakes = flakes,
-            .ends = .{ counts[0], counts[0] + counts[1] },
+            .ends = .{ counts[0], counts[0] + counts[1], counts[0] + counts[1] + counts[2] },
             .drift = drift,
             .caps = caps,
             .ground = ground,
@@ -420,7 +437,8 @@ pub const Sim = struct {
     fn layerOf(self: *const Sim, i: usize) Layer {
         if (i < self.ends[0]) return .near;
         if (i < self.ends[1]) return .mid;
-        return .far;
+        if (i < self.ends[2]) return .far;
+        return .front;
     }
 
     fn rand(self: *Sim, lo: f32, hi: f32) f32 {
@@ -1174,33 +1192,12 @@ pub const Sim = struct {
     /// how many of them are behind the lying snow.
     pub fn instances(self: *const Sim, out: []Instance) struct { n: usize, back: usize } {
         var n: usize = 0;
-        // Far, then mid, behind the lying snow.
-        var layer_i: usize = 3;
-        var back: usize = 0;
-        while (layer_i > 0) {
-            layer_i -= 1;
-            const lo: usize = switch (layer_i) {
-                0 => 0,
-                1 => self.ends[0],
-                else => self.ends[1],
-            };
-            const hi: usize = switch (layer_i) {
-                0 => self.ends[0],
-                1 => self.ends[1],
-                else => self.flakes.len,
-            };
-            if (layer_i == 0) back = n;
-            const l = looks[layer_i];
-            for (self.flakes[lo..hi]) |f| {
-                if (!f.shown or n >= out.len) continue;
-                out[n] = .{
-                    .pos_vel = .{ f.p[0], f.p[1], f.v[0], f.v[1] },
-                    .look = .{ f.r, if (f.crystal) 1 else 0, f.angle, f.spin },
-                    .tint = .{ l.alpha, l.depth, 0, 0 },
-                };
-                n += 1;
-            }
-        }
+        // Far, then mid, behind the lying snow; then the near flakes, what
+        // is falling off windows, and nearest of all the blurred ones.
+        self.layerInstances(out, &n, .far);
+        self.layerInstances(out, &n, .mid);
+        const back = n;
+        self.layerInstances(out, &n, .near);
         for (self.drift[0..self.drift_n]) |f| {
             if (n >= out.len) break;
             out[n] = .{
@@ -1210,7 +1207,33 @@ pub const Sim = struct {
             };
             n += 1;
         }
+        self.layerInstances(out, &n, .front);
         return .{ .n = n, .back = back };
+    }
+
+    fn layerInstances(self: *const Sim, out: []Instance, n: *usize, layer: Layer) void {
+        const lo: usize = switch (layer) {
+            .near => 0,
+            .mid => self.ends[0],
+            .far => self.ends[1],
+            .front => self.ends[2],
+        };
+        const hi: usize = switch (layer) {
+            .near => self.ends[0],
+            .mid => self.ends[1],
+            .far => self.ends[2],
+            .front => self.flakes.len,
+        };
+        const l = looks[@intFromEnum(layer)];
+        for (self.flakes[lo..hi]) |f| {
+            if (!f.shown or n.* >= out.len) continue;
+            out[n.*] = .{
+                .pos_vel = .{ f.p[0], f.p[1], f.v[0], f.v[1] },
+                .look = .{ f.r, if (f.crystal) 1 else 0, f.angle, f.spin },
+                .tint = .{ l.alpha, l.depth, 0, l.blur * self.s + l.blur_frac * f.r },
+            };
+            n.* += 1;
+        }
     }
 
     pub fn maxInstances(self: *const Sim) usize {
@@ -1225,17 +1248,17 @@ const flake_vert: [*:0]const u8 =
     \\layout(location = 0) in vec2 aCorner;
     \\layout(location = 1) in vec4 aPosVel;
     \\layout(location = 2) in vec4 aLook;   // radius, kind (0 grain, 1 crystal, 2 clump), angle, spin
-    \\layout(location = 3) in vec4 aTint;   // alpha, depth, a clump's seed
+    \\layout(location = 3) in vec4 aTint;   // alpha, depth, a clump's seed, blur px
     \\uniform vec2 uRes;
     \\uniform float uLead;                  // seconds from the last step (<= 0)
     \\out vec2 vP;
     \\flat out vec3 vLook;
-    \\flat out vec3 vTint;
+    \\flat out vec4 vTint;
     \\void main() {
-    \\    float ext = aLook.x * (aLook.y > 1.5 ? 1.35 : 1.0) + 2.0;
+    \\    float ext = aLook.x * (aLook.y > 1.5 ? 1.35 : 1.0) + aTint.w + 2.0;
     \\    vP = aCorner * ext;
     \\    vLook = vec3(aLook.x, aLook.y, aLook.z + aLook.w * uLead);
-    \\    vTint = aTint.xyz;
+    \\    vTint = aTint;
     \\    vec2 at = aPosVel.xy + aPosVel.zw * uLead;
     \\    gl_Position = vec4((at + vP) / uRes * 2.0 - 1.0, 0.0, 1.0);
     \\}
@@ -1248,7 +1271,7 @@ const flake_frag: [*:0]const u8 =
     \\precision highp float;
     \\in vec2 vP;
     \\flat in vec3 vLook;
-    \\flat in vec3 vTint;
+    \\flat in vec4 vTint;
     \\uniform vec3 uInk;
     \\uniform vec3 uFar;
     \\uniform vec3 uFill;
@@ -1279,9 +1302,12 @@ const flake_frag: [*:0]const u8 =
     \\    }
     \\    if (vLook.y < 0.5) {
     \\        // Below a pixel across, a grain is drawn as a pixel's worth
-    \\        // of its coverage.
+    \\        // of its coverage. Out of focus, its edge spreads over the
+    \\        // blur, keeping the light it has.
     \\        float r = max(R, 0.75);
-    \\        a = clamp(r + 0.5 - length(vP), 0.0, 1.0) * min(1.0, (R * R) / (r * r));
+    \\        float b = max(vTint.w, 0.5);
+    \\        a = (1.0 - smoothstep(r - b, r + b, length(vP))) * min(1.0, (R * R) / (r * r));
+    \\        a *= min(1.0, r * r / (r * r + b * b * 0.33));
     \\    } else {
     \\        float c = cos(vLook.z), s = sin(vLook.z);
     \\        vec2 p = mat2(c, s, -s, c) * vP;
@@ -1409,6 +1435,9 @@ pub const Context = struct {
     far: [3]f32 = .{ 0.4, 0.45, 0.6 },
     fill: [3]f32 = .{ 0.85, 0.87, 0.92 },
     crust: [3]f32 = .{ 1, 1, 1 },
+    /// The windows' lamplight, and how strong it is (0 = unlit).
+    warm: [3]f32 = .{ 0.95, 0.75, 0.48 },
+    lamps: f32,
 
     inst: []Instance,
     inst_n: usize = 0,
@@ -1435,7 +1464,7 @@ pub const Context = struct {
 
     fu: Uniforms(.{ .res = "uRes", .lead = "uLead", .ink = "uInk", .far = "uFar", .fill = "uFill", .crust = "uCrust" }) = .{},
     cu: Uniforms(.{ .res = "uRes", .heights = "uHeights", .fill = "uFill", .crust = "uCrust", .outline = "uOutline" }) = .{},
-    mu: Uniforms(.{ .snow = "iSnow", .ink = "iSnowInk" }) = .{},
+    mu: Uniforms(.{ .snow = "iSnow", .ink = "iSnowInk", .warm = "iSnowWarm", .lamp = "iSnowLamp" }) = .{},
 
     pub fn init(allocator: std.mem.Allocator, width: f32, height: f32, params: config_mod.EffectParams) !Context {
         var music = try spectral.Analyzer.init(allocator, params);
@@ -1447,6 +1476,7 @@ pub const Context = struct {
             .rate = std.math.clamp(params.getFloat("rate", 1.0), 0.05, 50.0),
             .size = std.math.clamp(params.getFloat("size", 1.0), 0.3, 3.0),
             .crystals = std.math.clamp(params.getFloat("crystals", 0.3), 0.0, 1.0),
+            .bokeh = std.math.clamp(params.getFloat("bokeh", 1.0), 0.0, 4.0),
         });
         errdefer sim.deinit();
         const inst = try allocator.alloc(Instance, sim.maxInstances());
@@ -1460,6 +1490,7 @@ pub const Context = struct {
             .width = width,
             .height = height,
             .color = std.math.clamp(params.getInt("color", -1), -1, 15),
+            .lamps = std.math.clamp(params.getFloat("lamps", 1.0), 0.0, 3.0),
             .inst = inst,
             .heights = heights,
         };
@@ -1536,6 +1567,13 @@ pub const Context = struct {
             ink[1] * 0.86 + blue.g * 0.14,
             ink[2] * 0.86 + blue.b * 0.14,
         };
+        // Lamplight: the theme's yellow, leaning a little to its red so a
+        // pale yellow still reads as warm rather than khaki.
+        if (p.color_count > 3) {
+            const y = p.colors[3];
+            const r = p.colors[1];
+            self.warm = .{ y.r * 0.8 + r.r * 0.2, y.g * 0.8 + r.g * 0.2, y.b * 0.8 + r.b * 0.2 };
+        }
         self.crust = .{
             @min(1.0, ink[0] + (1.0 - ink[0]) * 0.5),
             @min(1.0, ink[1] + (1.0 - ink[1]) * 0.5),
@@ -1698,6 +1736,8 @@ pub const Context = struct {
         c.glBindTexture(c.GL_TEXTURE_2D, self.tex);
         self.mu.int(.snow, 0);
         self.mu.f3(.ink, self.ink[0], self.ink[1], self.ink[2]);
+        self.mu.f3(.warm, self.warm[0], self.warm[1], self.warm[2]);
+        self.mu.f2(.lamp, self.lamps, 170.0 * self.sim.s);
     }
 
     pub fn deinit(self: *Context) void {

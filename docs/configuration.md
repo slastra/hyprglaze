@@ -243,6 +243,8 @@ rate = 1.0            # how fast snow piles up (0.05-50); 1 whitens a window's t
 depth = 1.0           # how deep it lies before it settles as fast as it falls (0.1-4); 1 is about 36 px at 4K
 size = 1.0            # how big the flakes are (0.3-3)
 crystals = 0.3        # the share of near flakes drawn as six-armed crystals (0-1)
+bokeh = 1.0           # how many big out-of-focus flakes drift by nearest the eye (0 = none, up to 4)
+lamps = 1.0           # how much warm light the windows throw on the snow round them (0 = unlit, up to 3)
 color = -1            # the snow's color, as a palette slot (-1 = the foreground)
 music = true          # a loud passage quickens the wind and thickens the fall
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
