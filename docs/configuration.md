@@ -12,7 +12,7 @@ has the short version.
 # Effects: particles, windowglow, concentric, fluid, starfield,
 #          visualizer, milkdrop, glitch, buddy, ai-buddy, tide, fire, swarm,
 #          voltaic, moire, ivy, whorl, weft, crystal, fur, amorphous, laser,
-#          flux, coral, cellbloom, orbs, memphis, darkwave, skein, dither
+#          flux, coral, cellbloom, orbs, memphis, darkwave, skein, dither, snow
 effect = "fluid"
 theme = "Rosé Pine"
 # output = "DP-1"     # monitor to render on; default is the focused one
@@ -234,6 +234,17 @@ from = 5              # the color against the window's frame, as a palette slot 
 to = 4                # the color at the fringe, as a palette slot
 music = true          # the tone swells and more dots light: the ring against the frame with the bass,
                       #   each ring out with the next band up, the fringe with the top
+# sink = "..."        # PulseAudio monitor source (auto-detected by default)
+
+[snow]
+amount = 1.0          # how many flakes are falling (0-4)
+wind = 1.0            # how hard the breeze blows (-4 to 4); negative blows right to left
+rate = 1.0            # how fast snow piles up (0.05-50); 1 whitens a window's top in about a minute
+depth = 1.0           # how deep it lies before it settles as fast as it falls (0.1-4); 1 is about 36 px at 4K
+size = 1.0            # how big the flakes are (0.3-3)
+crystals = 0.3        # the share of near flakes drawn as six-armed crystals (0-1)
+color = -1            # the snow's color, as a palette slot (-1 = the foreground)
+music = true          # a loud passage quickens the wind and thickens the fall
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 
 [glitch]

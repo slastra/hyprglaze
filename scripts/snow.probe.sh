@@ -1,0 +1,76 @@
+# Probe for snow: two windows left out in it until their tops are white,
+# then everything that takes snow off again: a window thrown about (its
+# snow streams off as powder), a cursor flick across a cap, a workspace
+# round-trip (which must take nothing), and a window closing (it drops
+# what it held).
+#
+#   HG_BMODE=2560x1440 scripts/hypr-harness.sh scripts/snow.probe.sh
+#
+# HG_GROW (30s) is how long it snows before the first transition, at
+# HG_RATE (8) times the normal rate so that it is worth looking at.
+# HG_THEME the theme; HG_AMOUNT, HG_WIND, HG_DEPTH, HG_SIZE, HG_CRYSTALS
+# the [snow] knobs.
+# Produces $OUT/shots/snow-*.png.
+
+# Screenshots only, so hidden (15fps) is fine; HG_SHOW=1 to watch it.
+[ -n "${HG_SHOW:-}" ] && show_harness
+mkdir -p "$OUT/ccfg/hypr"
+cat > "$OUT/ccfg/hypr/hyprglaze.toml" <<TOML
+effect = "snow"
+theme  = "${HG_THEME:-Rosé Pine}"
+[transition]
+duration = 0.0
+fade_in = 0.0
+[cursor]
+smoothing = 0.001
+[snow]
+music = false
+rate = ${HG_RATE:-8}
+amount = ${HG_AMOUNT:-1.0}
+wind = ${HG_WIND:-1.0}
+depth = ${HG_DEPTH:-1.0}
+size = ${HG_SIZE:-1.0}
+crystals = ${HG_CRYSTALS:-0.3}
+TOML
+
+place snow-a 11 200 420 700 420
+place snow-b 11 1050 650 420 380
+start_effect "$MON_B" snow snow "$OUT/ccfg"
+S_PID=$EFFECT_PID
+move_cursor $((BX + 60)) $((BY + 60)) || true
+
+burst() {   # PREFIX N
+    local k
+    for k in $(seq 1 "$2"); do grab "$1-$k" "$MON_B"; done
+}
+
+sleep 3; grab snow-start "$MON_B"
+sleep "${HG_GROW:-30}"; grab snow-grown "$MON_B"
+
+# B (focused) thrown back and forth: its cap streams off behind it.
+for x in 650 1050 650 1050; do
+    E "hl.dispatch(hl.dsp.window.move({ x = $((BX + x)), y = $((BY + 650)), relative = false }))" >/dev/null
+    grab "snow-throw-$x-$RANDOM" "$MON_B"
+done
+burst snow-thrown 3
+sleep 4; grab snow-after-throw "$MON_B"
+
+# A cursor flick right across A's cap.
+for x in 150 350 550 750 950; do move_cursor $((BX + x)) $((BY + 400)) || true; done
+burst snow-flick 2
+
+# Workspace round-trip: both caps come back as they were.
+sleep 2; grab snow-before-away "$MON_B"
+E "hl.dispatch(hl.dsp.focus({ workspace = 12 }))" >/dev/null
+sleep 2; grab snow-away "$MON_B"
+E "hl.dispatch(hl.dsp.focus({ workspace = 11 }))" >/dev/null
+sleep 1.5; grab snow-back "$MON_B"
+
+# A closes: it drops what it held.
+kill "${CLIENT_PIDS[0]}"
+burst snow-close 5
+sleep 4; grab snow-closed "$MON_B"
+
+echo "  cpu=$(ps -o %cpu= -p $S_PID)%"
+expect "kill -0 $S_PID" "daemon still running"
+expect "! grep -qiE 'error|panic' $OUT/hyprglaze-snow.log" "no errors in the daemon log"
