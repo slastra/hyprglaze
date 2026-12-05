@@ -1,6 +1,6 @@
 # Probe for snow: two windows left out in it until their tops are white,
-# then everything that takes snow off again: a window thrown about (its
-# snow streams off as powder), a cursor flick across a cap, a window
+# then everything that takes snow off again: a window shaken (its snow is
+# thrown off), a window thrown about (its snow streams off as powder), a cursor flick across a cap, a window
 # closing (what it held breaks into clumps), and a workspace round-trip
 # (the snow slides off with its window and it comes back bare).
 #
@@ -8,6 +8,7 @@
 #
 # HG_GROW (30s) is how long it snows before the first transition, at
 # HG_RATE (8) times the normal rate so that it is worth looking at.
+# HG_ROUND (8) and HG_BORDER (1) are Hyprland's corner rounding and border.
 # HG_THEME the theme; HG_AMOUNT, HG_WIND, HG_DEPTH, HG_SIZE, HG_CRYSTALS
 # the [snow] knobs.
 # Produces $OUT/shots/snow-*.png.
@@ -33,6 +34,9 @@ size = ${HG_SIZE:-1.0}
 crystals = ${HG_CRYSTALS:-0.3}
 TOML
 
+# Rounded corners with a border, as most desktops have them: the snow
+# rests on the outline and runs off the steep end of each corner.
+E "hl.config({ decoration = { rounding = ${HG_ROUND:-8} }, general = { border_size = ${HG_BORDER:-1} } })" >/dev/null
 place snow-a 11 200 420 700 420
 place snow-b 11 1050 650 420 380
 start_effect "$MON_B" snow snow "$OUT/ccfg"
@@ -46,6 +50,15 @@ burst() {   # PREFIX N
 
 sleep 3; grab snow-start "$MON_B"
 sleep "${HG_GROW:-30}"; grab snow-grown "$MON_B"
+
+# B (focused) shaken: quick moves either way throw its snow off.
+for k in 1 2 3 4 5 6; do
+    E "hl.dispatch(hl.dsp.window.move({ x = $((BX + 1050 + (k % 2) * 90)), y = $((BY + 650)), relative = false }))" >/dev/null
+    sleep 0.08
+done
+burst snow-shaken 3
+E "hl.dispatch(hl.dsp.window.move({ x = $((BX + 1050)), y = $((BY + 650)), relative = false }))" >/dev/null
+sleep 6; grab snow-regrown "$MON_B"
 
 # B (focused) thrown back and forth: its cap streams off behind it.
 for x in 650 1050 650 1050; do

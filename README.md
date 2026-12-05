@@ -53,7 +53,7 @@ hyprglaze renders GLSL shaders and modular effects on the background layer. The 
 | `darkwave` | A strict grid of small square lamps, woken by slow swells and by real waves from cursor, windows and music |
 | `skein` | Ribbons of thin lines strung between slow waves, plucked like strings by the cursor and dancing to music |
 | `dither` | A one-bit halo of Bayer dither dots round the focused window, which lifts off and flies when focus moves |
-| `snow` | Snow falls past your windows and piles up on them, and streams off as powder when you drag one |
+| `snow` | Snow falls past your windows and piles up on them, and flies off again when you shake one |
 | `flux` | Magnetic field lines: every window is a bar magnet, the cursor a compass needle, and pulses run with music |
 | `crystal` | A ray-traced cluster of quartz shards with real dispersion, lit by your windows, the focused one as key |
 

@@ -8,6 +8,9 @@
 //! What lies there is modelled after Fearing, "Computer Modelling of
 //! Fallen Snow" (SIGGRAPH 2000), cut down to one dimension: every window's
 //! top edge, and the bottom of the screen, carries a row of snow columns.
+//! A window's top is its outline as Hyprland draws it: over the border,
+//! and down round its rounded corners, so snow piles where the top is
+//! flat enough to hold it and runs off where a corner turns steep.
 //! As in Fearing, snow builds up wherever a surface is open to the sky,
 //! and not where something above it shelters it: a window keeps the snow
 //! off whatever is under it, slanted the way the wind is blowing. The
@@ -24,6 +27,11 @@
 //! through still air has the air rush over its top, so its snow streams
 //! off behind it. A fast cursor is a gust that does the same where it
 //! passes and swirls the flakes. Nothing else lifts snow.
+//!
+//! Snow is held on a window by friction and its own cohesion, and only so
+//! hard: a window that jerks harder than that grip can carry it (shaken,
+//! or yanked) leaves its snow behind, flung on at the speed it had while
+//! the window turns under it.
 //!
 //! Snow that loses its footing falls as clumps. Snow holds together, so
 //! what creeps off a window's end hangs there until a clump's worth
@@ -80,9 +88,14 @@ const max_owed: f32 = step * 4.0;
 const jump_speed: f32 = 9000.0;
 /// How quickly the tracked velocity follows a window (seconds).
 const tau_vel: f32 = 0.025;
+/// The eased velocity, and the acceleration read off it (seconds).
+const tau_slow: f32 = 0.06;
+const tau_acc: f32 = 0.04;
 
 /// Slope snow holds without slumping (tan of its angle of repose).
 const repose: f32 = 0.85;
+/// Snow's friction on a window, as a share of its weight.
+const snow_friction: f32 = 0.5;
 
 pub const Layer = enum(u2) { near, mid, far, drift };
 
@@ -161,6 +174,11 @@ pub const Cap = struct {
     top_prev: f32 = 0,
     pos: [2]f32 = .{ 0, 0 },
     vel: [2]f32 = .{ 0, 0 },
+    /// The velocity again, eased further, and its rate of change: the
+    /// window's acceleration, steady enough to read through positions
+    /// that arrive on the watcher's ticks rather than every frame.
+    vel_slow: [2]f32 = .{ 0, 0 },
+    acc: [2]f32 = .{ 0, 0 },
     n: usize = 0,
     h: []f32,
     /// Snow lifted or spilled that has not yet made a whole particle, per
@@ -205,6 +223,9 @@ pub const FrameIn = struct {
     carried: bool = false,
     /// Loudness, 0..1.
     music: f32 = 0,
+    /// Hyprland's window outline in px: border, outer corner radius,
+    /// rounding_power.
+    outline: [3]f32 = .{ 0, 0, 2 },
 };
 
 pub const Instance = extern struct {
@@ -244,6 +265,13 @@ pub const Sim = struct {
     cols: []f32,
     ground: Cap,
     scratch: []f32,
+    /// A cap's surface heights while it relaxes.
+    bases: []f32,
+    /// Hyprland's window outline, in px: border width, outer corner
+    /// radius (0 = square), and the corners' rounding_power.
+    border: f32 = 0,
+    round_r: f32 = 0,
+    round_p: f32 = 2,
 
     gust: [][2]f32,
     gust_tmp: [][2]f32,
@@ -275,6 +303,9 @@ pub const Sim = struct {
     clump_min: f32,
     settle_k: f32,
     threshold: f32,
+    /// The acceleration snow's cohesion holds against, beyond friction
+    /// (px/s²).
+    cohesion: f32,
     erode_k: f32,
 
     const base_density: f32 = 0.6;
@@ -316,6 +347,8 @@ pub const Sim = struct {
 
         const scratch = try allocator.alloc(f32, max_cols + 1);
         errdefer allocator.free(scratch);
+        const bases = try allocator.alloc(f32, max_cols + 1);
+        errdefer allocator.free(bases);
 
         const gcell = 48.0 * scale;
         const gw: usize = @as(usize, @intFromFloat(@ceil(w / gcell))) + 1;
@@ -345,6 +378,7 @@ pub const Sim = struct {
             .caps = caps,
             .ground = ground,
             .scratch = scratch,
+            .bases = bases,
             .gust = gust,
             .gust_tmp = gust_tmp,
             .gw = gw,
@@ -357,6 +391,7 @@ pub const Sim = struct {
             .clump_min = 24.0 * scale * scale,
             .settle_k = growth / deep,
             .threshold = 650.0 * scale,
+            .cohesion = 6000.0 * scale,
             .erode_k = 7.0 * scale,
             .cols = cols,
         };
@@ -376,6 +411,7 @@ pub const Sim = struct {
         a.free(self.caps);
         a.free(self.cols);
         a.free(self.scratch);
+        a.free(self.bases);
         a.free(self.gust);
         a.free(self.gust_tmp);
         a.destroy(self);
@@ -510,6 +546,8 @@ pub const Sim = struct {
         cap.top_prev = w.y + w.h;
         cap.pos = .{ w.x, w.y };
         cap.vel = .{ 0, 0 };
+        cap.vel_slow = .{ 0, 0 };
+        cap.acc = .{ 0, 0 };
         @memset(cap.open, 0);
         cap.edge = .{ 0, 0 };
         cap.edge_need = .{ self.clumpSize(), self.clumpSize() };
@@ -521,6 +559,24 @@ pub const Sim = struct {
 
     fn colsFor(self: *const Sim, width: f32) usize {
         return @min(max_cols, @as(usize, @intFromFloat(@max(0.0, @round(width / self.cell)))));
+    }
+
+    /// Where a cap's column i rests, px above its window's top edge: on
+    /// the border, and lower round a rounded corner, which is a circle or,
+    /// for Hyprland's rounding_power above 2, a squarer superellipse. The
+    /// ground is flat.
+    pub fn baseAt(self: *const Sim, cap: *const Cap, i: usize) f32 {
+        if (cap == &self.ground) return 0;
+        const b = self.border;
+        const ro = self.round_r;
+        if (ro <= 0) return b;
+        const xl = (@as(f32, @floatFromInt(i)) + 0.5) * self.cell;
+        // From the nearer outer edge, which is the border's.
+        const x = @max(0.0, @min(xl, cap.rect[2] - xl)) + b;
+        if (x >= ro) return b;
+        const t = (ro - x) / ro;
+        const p = self.round_p;
+        return b - ro * (1.0 - std.math.pow(f32, 1.0 - std.math.pow(f32, t, p), 1.0 / p));
     }
 
     /// Height at a column, by x on the screen.
@@ -656,7 +712,7 @@ pub const Sim = struct {
             cap.owed[i] -= self.powder_area;
             const s = self.s;
             const x = cap.rect[0] + (@as(f32, @floatFromInt(i)) + self.rand(0, 1)) * self.cell;
-            const y = cap.top() + self.rand(0, @max(cap.h[i], 1.0));
+            const y = cap.top() + self.baseAt(cap, i) + self.rand(0, @max(cap.h[i], 1.0));
             // Kicked up into the air that lifted it and carried off on it.
             const air = self.airAt(x, y);
             self.spawnPowder(x, y, .{ air[0] + self.rand(-30, 30) * s, air[1] + self.rand(30, 110) * s }, .drift);
@@ -666,7 +722,7 @@ pub const Sim = struct {
     /// Columns first..last of a cap (heights in `h`, laid out as the cap
     /// is now) lose their footing: the snow breaks into clumps a few
     /// columns wide, and a little of it into powder.
-    fn breakOff(self: *Sim, cap: *Cap, h: []const f32, first: usize, last: usize) void {
+    fn breakOff(self: *Sim, cap: *Cap, h: []const f32, first: usize, last: usize, vel: [2]f32) void {
         const s = self.s;
         var j = first;
         while (j <= last) {
@@ -681,8 +737,8 @@ pub const Sim = struct {
                 const mid = (@as(f32, @floatFromInt(j)) + @as(f32, @floatFromInt(end))) * 0.5;
                 const x = cap.rect[0] + mid * self.cell;
                 const deep = m / (@as(f32, @floatFromInt(end - j)) * self.cell);
-                const y = cap.top() + deep * 0.5;
-                const v = [2]f32{ cap.vel[0] + self.rand(-20, 20) * s, @min(cap.vel[1], 0.0) + self.rand(-25, 10) * s };
+                const y = cap.top() + self.baseAt(cap, (j + end) / 2) + deep * 0.5;
+                const v = [2]f32{ vel[0] + self.rand(-20, 20) * s, vel[1] + self.rand(-25, 10) * s };
                 // The break is not clean: some of it crumbles, and the
                 // crumbs drop each at its own pace, a puff round the clump.
                 const fines = m * self.rand(0.05, 0.12);
@@ -690,7 +746,7 @@ pub const Sim = struct {
                 var k = fines;
                 while (k >= self.powder_area) : (k -= self.powder_area) {
                     const px = cap.rect[0] + (@as(f32, @floatFromInt(j)) + self.rand(0, @floatFromInt(end - j))) * self.cell;
-                    self.spawnPowder(px, cap.top() + self.rand(0, deep), .{ v[0] + self.rand(-30, 30) * s, v[1] - self.rand(0, 120) * s }, .crumb);
+                    self.spawnPowder(px, cap.top() + self.baseAt(cap, (j + end) / 2) + self.rand(0, deep), .{ v[0] + self.rand(-30, 30) * s, v[1] - self.rand(0, 120) * s }, .crumb);
                 }
             }
             j = end;
@@ -698,7 +754,7 @@ pub const Sim = struct {
     }
 
     fn spillAll(self: *Sim, cap: *Cap) void {
-        if (cap.n > 0) self.breakOff(cap, cap.h[0..cap.n], 0, cap.n - 1);
+        if (cap.n > 0) self.breakOff(cap, cap.h[0..cap.n], 0, cap.n - 1, .{ cap.vel[0], @min(cap.vel[1], 0.0) });
         @memset(cap.h[0..cap.n], 0);
         cap.edge = .{ 0, 0 };
     }
@@ -722,7 +778,7 @@ pub const Sim = struct {
             };
             if (off and off_run == null) off_run = j;
             if (!off and off_run != null) {
-                self.breakOff(cap, tmp[0..old_n], off_run.?, j - 1);
+                self.breakOff(cap, tmp[0..old_n], off_run.?, j - 1, .{ cap.vel[0], @min(cap.vel[1], 0.0) });
                 off_run = null;
             }
         }
@@ -759,7 +815,21 @@ pub const Sim = struct {
                 cap.vel[1] += (vy - cap.vel[1]) * k;
             }
         }
-        if (jumped) cap.vel = .{ 0, 0 };
+        if (jumped) {
+            cap.vel = .{ 0, 0 };
+            cap.vel_slow = .{ 0, 0 };
+            cap.acc = .{ 0, 0 };
+        } else if (dt > 0) {
+            const ks = 1.0 - @exp(-dt / tau_slow);
+            const ka = 1.0 - @exp(-dt / tau_acc);
+            for (0..2) |k| {
+                const was = cap.vel_slow[k];
+                cap.vel_slow[k] += (cap.vel[k] - cap.vel_slow[k]) * ks;
+                cap.acc[k] += ((cap.vel_slow[k] - was) / dt - cap.acc[k]) * ka;
+                if (@abs(cap.vel_slow[k]) < 1e-3) cap.vel_slow[k] = 0;
+                if (@abs(cap.acc[k]) < 1e-3) cap.acc[k] = 0;
+            }
+        }
         cap.pos = .{ w.x, w.y };
 
         // A move carries the snow; a resize slides the edge under it.
@@ -782,22 +852,30 @@ pub const Sim = struct {
         const talus = self.cell * repose;
         const creep = @min(0.2, 2.5 * dt);
         const flux = self.scratch; // flux[i] flows from i-1 to i; [0] and [n] are the ends
+        // Slopes are of the snow's surface: the window's own outline under
+        // it, and the snow on that. Only snow moves, never more than half
+        // of what a column holds in a step.
+        const base = self.bases;
+        for (0..n) |i| base[i] = self.baseAt(cap, i) + cap.h[i];
         flux[0] = 0;
         flux[n] = 0;
         for (1..n) |i| {
-            const d = cap.h[i - 1] - cap.h[i];
+            const d = base[i - 1] - base[i];
             var q = d * creep;
             const ex = @abs(d) - talus;
             if (ex > 0) q += std.math.sign(d) * ex * 0.25;
+            q = if (q > 0) @min(q, cap.h[i - 1] * 0.5) else @max(q, -cap.h[i] * 0.5);
             flux[i] = q;
         }
         if (open_ends) {
-            // Past each end is a drop: the outer half column holds half
-            // the slope, and what stands steeper runs off.
-            const ex0 = cap.h[0] - talus * 0.5;
-            if (ex0 > 0) flux[0] = -ex0 * 0.25;
-            const exn = cap.h[n - 1] - talus * 0.5;
-            if (exn > 0) flux[n] = exn * 0.25;
+            // Past each end is a drop to the foot of the corner: the outer
+            // half column holds half the slope, and what stands steeper
+            // runs off.
+            const wall = if (self.round_r > 0) self.border - self.round_r else 0;
+            const ex0 = base[0] - wall - talus * 0.5;
+            if (ex0 > 0) flux[0] = -@min(ex0 * 0.25, cap.h[0] * 0.5);
+            const exn = base[n - 1] - wall - talus * 0.5;
+            if (exn > 0) flux[n] = @min(exn * 0.25, cap.h[n - 1] * 0.5);
         }
         const keep = @exp(-self.settle_k * dt);
         var hmax: f32 = 0;
@@ -818,14 +896,39 @@ pub const Sim = struct {
                 const m = cap.edge[side];
                 const r = @sqrt(m / std.math.pi);
                 const x = if (side == 0) cap.rect[0] - r * 0.6 else cap.rect[0] + cap.rect[2] + r * 0.6;
-                const hend = if (side == 0) cap.h[0] else cap.h[n - 1];
+                const end_i = if (side == 0) 0 else n - 1;
                 const s = self.s;
-                self.spawnClump(x, cap.top() + hend * 0.5 + r * 0.3, m, .{ cap.vel[0] + (if (side == 0) -self.rand(5, 25) else self.rand(5, 25)) * s, @min(cap.vel[1], 0.0) - self.rand(0, 20) * s });
+                self.spawnClump(x, cap.top() + self.baseAt(cap, end_i) + cap.h[end_i] * 0.5 + r * 0.3, m, .{ cap.vel[0] + (if (side == 0) -self.rand(5, 25) else self.rand(5, 25)) * s, @min(cap.vel[1], 0.0) - self.rand(0, 20) * s });
                 cap.edge[side] = 0;
                 cap.edge_need[side] = self.clumpSize();
             }
         }
         cap.hmax = hmax;
+    }
+
+    /// Snow rides a window by friction, pressed on by its weight, and by
+    /// its own cohesion. A window accelerating past that grip (sideways
+    /// beyond friction and cohesion, or down faster than snow falls)
+    /// leaves snow behind: it goes on at the speed the window had a
+    /// moment ago, and breaks into clumps as it goes.
+    fn shake(self: *Sim, cap: *Cap, dt: f32) void {
+        if (cap.hmax <= 0) return;
+        const s = self.s;
+        const g = 1600.0 * s;
+        const a = cap.acc;
+        const side = @abs(a[0]) - (snow_friction * @max(g + a[1], 0.0) + self.cohesion);
+        const drop = -a[1] - g - self.cohesion * 0.5;
+        const over = @max(side, drop) / self.cohesion;
+        if (over <= 0) return;
+        const frac = 1.0 - @exp(-dt * 10.0 * @min(over, 5.0));
+        const loose = self.scratch;
+        for (0..cap.n) |i| {
+            loose[i] = cap.h[i] * frac;
+            cap.h[i] -= loose[i];
+        }
+        // It kept the velocity the window had before the jerk.
+        const kept = [2]f32{ cap.vel_slow[0] - a[0] * tau_slow, cap.vel_slow[1] - a[1] * tau_slow };
+        self.breakOff(cap, loose[0..cap.n], 0, cap.n - 1, kept);
     }
 
     /// The air lifts what it blows across hard enough.
@@ -836,7 +939,7 @@ pub const Sim = struct {
         while (i < cap.n) : (i += 1) {
             if (cap.h[i] <= 0) continue;
             const x = cap.rect[0] + (@as(f32, @floatFromInt(i)) + 0.5) * self.cell;
-            const y = cap.top() + cap.h[i];
+            const y = cap.top() + self.baseAt(cap, i) + cap.h[i];
             const air = self.airAt(x, y);
             const rx = air[0] - cap.vel[0];
             const ry = air[1] - cap.vel[1];
@@ -855,7 +958,7 @@ pub const Sim = struct {
             if (!cap.used or !cap.seen) continue;
             const i = self.colAt(cap, x) orelse continue;
             const top = cap.top();
-            const hv = cap.h[i];
+            const hv = self.baseAt(cap, i) + cap.h[i];
             if (py0 >= cap.top_prev + hv and py < top + hv) return cap;
         }
         if (x >= 0 and x < self.ground.rect[2]) {
@@ -927,7 +1030,9 @@ pub const Sim = struct {
 
         if (!self.carried) {
             for (self.caps) |*cap| {
-                if (cap.used and cap.seen) self.erode(cap, dt);
+                if (!cap.used or !cap.seen) continue;
+                self.shake(cap, dt);
+                self.erode(cap, dt);
             }
             self.erode(&self.ground, dt);
         }
@@ -1001,6 +1106,9 @@ pub const Sim = struct {
         const dt = std.math.clamp(in.dt, 0.0, 0.25);
         self.frame_no += 1;
         self.carried = in.carried;
+        self.border = @max(in.outline[0], 0);
+        self.round_r = @max(in.outline[1], 0);
+        self.round_p = std.math.clamp(in.outline[2], 1.0, 20.0);
 
         for (in.closed) |addr| {
             for (self.caps) |*cap| {
@@ -1204,19 +1312,20 @@ const cap_vert: [*:0]const u8 =
     \\#version 300 es
     \\layout(location = 0) in vec2 aCorner;
     \\layout(location = 1) in vec4 aCap;    // left, top, cell, columns
-    \\layout(location = 2) in vec4 aCap2;   // row, tallest
+    \\layout(location = 2) in vec4 aCap2;   // row, tallest, on a window's outline
     \\uniform vec2 uRes;
+    \\uniform vec3 uOutline;               // border, corner radius, rounding power
     \\out vec2 vX;
     \\flat out vec4 vCap;
-    \\flat out float vRow;
+    \\flat out vec2 vRow;
     \\void main() {
     \\    float w = aCap.z * aCap.w;
-    \\    vec2 lo = vec2(aCap.x - 2.0, aCap.y - 1.0);
+    \\    vec2 lo = vec2(aCap.x - 2.0, aCap.y - 1.0 - aCap2.z * uOutline.y);
     \\    vec2 hi = vec2(aCap.x + w + 2.0, aCap.y + aCap2.y + 4.0);
     \\    vec2 px = mix(lo, hi, aCorner * 0.5 + 0.5);
     \\    vX = px;
     \\    vCap = aCap;
-    \\    vRow = aCap2.x;
+    \\    vRow = aCap2.xz;
     \\    gl_Position = vec4(px / uRes * 2.0 - 1.0, 0.0, 1.0);
     \\}
 ;
@@ -1228,15 +1337,28 @@ const cap_frag: [*:0]const u8 =
     \\precision highp float;
     \\in vec2 vX;
     \\flat in vec4 vCap;
-    \\flat in float vRow;
+    \\flat in vec2 vRow;
     \\uniform highp sampler2D uHeights;
     \\uniform vec3 uFill;
     \\uniform vec3 uCrust;
+    \\uniform vec3 uOutline;
     \\out vec4 fragColor;
     \\float col(int i) {
     \\    int n = int(vCap.w);
     \\    if (i < 0 || i >= n) return 0.0;
-    \\    return texelFetch(uHeights, ivec2(i, int(vRow)), 0).r;
+    \\    return texelFetch(uHeights, ivec2(i, int(vRow.x)), 0).r;
+    \\}
+    \\// The window's outline under the snow, above its top edge: the
+    \\// border, and down round a rounded corner (a superellipse; 2 is a
+    \\// circle). As the simulation's baseAt.
+    \\float base(float x) {
+    \\    if (vRow.y < 0.5) return 0.0;
+    \\    float b = uOutline.x, ro = uOutline.y, p = uOutline.z;
+    \\    if (ro <= 0.0) return b;
+    \\    float d = max(0.0, min(x, vCap.z * vCap.w - x)) + b;
+    \\    if (d >= ro) return b;
+    \\    float t = (ro - d) / ro;
+    \\    return b - ro * (1.0 - pow(max(1.0 - pow(t, p), 0.0), 1.0 / p));
     \\}
     \\// Catmull-Rom through the column heights; a column's height is at its
     \\// middle, and past each end the snow comes down to the window's edge.
@@ -1254,12 +1376,17 @@ const cap_frag: [*:0]const u8 =
     \\}
     \\void main() {
     \\    float cell = vCap.z;
-    \\    float u = (vX.x - vCap.x) / cell;
+    \\    float x = vX.x - vCap.x;
+    \\    float u = x / cell;
     \\    float h = height(u);
-    \\    float slope = (height(u + 0.25) - height(u - 0.25)) / (0.5 * cell);
-    \\    float d = ((vX.y - vCap.y) - h) / sqrt(1.0 + slope * slope);
+    \\    float floor0 = base(x);
+    \\    float top = floor0 + h;
+    \\    float slope = (base(x + 0.25 * cell) + height(u + 0.25) - base(x - 0.25 * cell) - height(u - 0.25)) / (0.5 * cell);
+    \\    float y = vX.y - vCap.y;
+    \\    float d = (y - top) / sqrt(1.0 + slope * slope);
     \\    float a = clamp(0.5 - d, 0.0, 1.0);
-    \\    if (vX.y < vCap.y) a = 0.0;
+    \\    // From the outline up; the thinnest dusting fades in.
+    \\    a *= clamp(y - floor0 + 0.5, 0.0, 1.0) * clamp(h * 1.5, 0.0, 1.0);
     \\    // The crust: the top pixel and a half.
     \\    float crust = clamp(d + 2.0, 0.0, 1.0);
     \\    vec3 c = mix(uFill, uCrust, crust);
@@ -1307,7 +1434,7 @@ pub const Context = struct {
     fbo: c.GLuint = 0,
 
     fu: Uniforms(.{ .res = "uRes", .lead = "uLead", .ink = "uInk", .far = "uFar", .fill = "uFill", .crust = "uCrust" }) = .{},
-    cu: Uniforms(.{ .res = "uRes", .heights = "uHeights", .fill = "uFill", .crust = "uCrust" }) = .{},
+    cu: Uniforms(.{ .res = "uRes", .heights = "uHeights", .fill = "uFill", .crust = "uCrust", .outline = "uOutline" }) = .{},
     mu: Uniforms(.{ .snow = "iSnow", .ink = "iSnowInk" }) = .{},
 
     pub fn init(allocator: std.mem.Allocator, width: f32, height: f32, params: config_mod.EffectParams) !Context {
@@ -1352,6 +1479,7 @@ pub const Context = struct {
             .cursor = state.cursor,
             .carried = carried,
             .music = std.math.clamp(self.music.bands.energy_ema * 1.6, 0.0, 1.0),
+            .outline = .{ state.window_border, state.window_round, state.window_round_power },
         });
 
         if (state.palette) |p| self.paint(p);
@@ -1380,7 +1508,8 @@ pub const Context = struct {
         @memcpy(self.heights[row * max_cols ..][0..cap.n], cap.h[0..cap.n]);
         self.caps[row] = .{
             .a = .{ cap.rect[0], cap.rect[1] + cap.rect[3], self.sim.cell, @floatFromInt(cap.n) },
-            .b = .{ @floatFromInt(row), cap.hmax, 0, 0 },
+            // Whether it sits on a window's outline, or is the ground.
+            .b = .{ @floatFromInt(row), cap.hmax, if (cap == &self.sim.ground) 0 else 1, 0 },
         };
         self.cap_n += 1;
         self.cols_max = @max(self.cols_max, cap.n);
@@ -1552,6 +1681,7 @@ pub const Context = struct {
             self.cu.int(.heights, 0);
             self.cu.f3(.fill, self.fill[0], self.fill[1], self.fill[2]);
             self.cu.f3(.crust, self.crust[0], self.crust[1], self.crust[2]);
+            self.cu.f3(.outline, self.sim.border, self.sim.round_r, self.sim.round_p);
             c.glBindVertexArray(self.cap_vao);
             c.glDrawArraysInstanced(c.GL_TRIANGLE_STRIP, 0, 4, @intCast(self.cap_n));
         }
@@ -1789,4 +1919,88 @@ test "a window that leaves the list a frame before its close event still drops i
     var clumps: usize = 0;
     for (sim.drift[0..sim.drift_n]) |f| clumps += @intFromBool(f.clump);
     try testing.expect(clumps > 10);
+}
+
+test "snow rests on a rounded corner where it is flat enough, and runs off where it turns steep" {
+    const sim = try testSim(.{ .rate = 10 });
+    defer sim.deinit();
+    // Hyprland's rounding 8 and border 1 at scale 1.25.
+    const outline = [3]f32{ 1.25, 11.25, 2 };
+    var t: f32 = 0;
+    while (t < 30) : (t += 1.0 / 60.0) _ = sim.frame(.{ .dt = 1.0 / 60.0, .windows = &.{win_a}, .outline = outline });
+    const cap = capOf(sim, 0xa).?;
+    const mid = cap.n / 2;
+    // The surface: on the border in the middle, down round the corner.
+    try testing.expectApproxEqAbs(@as(f32, 1.25), sim.baseAt(cap, mid), 1e-4);
+    try testing.expect(sim.baseAt(cap, 0) < 0);
+    try testing.expect(sim.baseAt(cap, 0) > -11.25);
+    try testing.expect(sim.baseAt(cap, 0) < sim.baseAt(cap, 1));
+    // The outermost column, on the steep end of the arc, holds less than
+    // the middle; the snow's surface still comes down toward the corner.
+    try testing.expect(cap.h[0] < cap.h[mid]);
+    const e0 = sim.baseAt(cap, 0) + cap.h[0];
+    const em = sim.baseAt(cap, mid) + cap.h[mid];
+    try testing.expect(e0 < em);
+    for (cap.h[0..cap.n]) |v| try testing.expect(v >= 0 and std.math.isFinite(v));
+}
+
+/// Frames at 120 Hz, with the window's x as the watcher last reported it:
+/// on its own ~16.7 ms tick, out of step with the frames, as drags arrive.
+fn drive(sim: *Sim, seconds: f32, w0: WindowRect, path: *const fn (t: f32) f32) void {
+    var w = w0;
+    var t: f32 = 0;
+    var tick: f32 = 0;
+    while (t < seconds) : (t += 1.0 / 120.0) {
+        if (t >= tick) {
+            w.x = w0.x + path(t);
+            tick += 0.0167;
+        }
+        _ = sim.frame(.{ .dt = 1.0 / 120.0, .windows = &.{w} });
+    }
+}
+
+/// A hand drag: up to 550 px/s over its first 0.15 s, then steady.
+fn dragPath(t: f32) f32 {
+    const ramp: f32 = 0.15;
+    const v: f32 = 550.0;
+    return if (t < ramp) 0.5 * v / ramp * t * t else v * (t - ramp * 0.5);
+}
+
+fn shakePath(t: f32) f32 {
+    return 70.0 * @sin(std.math.tau * 5.0 * t);
+}
+
+fn gentleShakePath(t: f32) f32 {
+    return 50.0 * @sin(std.math.tau * 3.0 * t);
+}
+
+test "a steady drag, however its positions arrive, keeps its snow" {
+    const sim = try testSim(.{ .rate = 10, .wind = 0 });
+    defer sim.deinit();
+    run(sim, 25, 1.0 / 60.0, &.{win_a});
+    const before = capOf(sim, 0xa).?.mass(sim.cell);
+    drive(sim, 1.0, win_a, &dragPath);
+    try testing.expect(capOf(sim, 0xa).?.mass(sim.cell) > before * 0.85);
+}
+
+test "shaking a window throws its snow off as clumps" {
+    const sim = try testSim(.{ .rate = 10, .wind = 0 });
+    defer sim.deinit();
+    run(sim, 25, 1.0 / 60.0, &.{win_a});
+    const before = capOf(sim, 0xa).?.mass(sim.cell);
+    sim.drift_n = 0;
+    drive(sim, 1.0, win_a, &shakePath);
+    try testing.expect(capOf(sim, 0xa).?.mass(sim.cell) < before * 0.3);
+    var clumps: usize = 0;
+    for (sim.drift[0..sim.drift_n]) |f| clumps += @intFromBool(f.clump);
+    try testing.expect(clumps > 5);
+}
+
+test "a gentler shake still throws most of it off" {
+    const sim = try testSim(.{ .rate = 10, .wind = 0 });
+    defer sim.deinit();
+    run(sim, 25, 1.0 / 60.0, &.{win_a});
+    const before = capOf(sim, 0xa).?.mass(sim.cell);
+    drive(sim, 1.5, win_a, &gentleShakePath);
+    try testing.expect(capOf(sim, 0xa).?.mass(sim.cell) < before * 0.5);
 }
