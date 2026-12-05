@@ -63,6 +63,15 @@ pub const HyprEvents = struct {
     /// Set when monitors are added or removed.
     monitor_dirty: std.atomic.Value(bool) = .init(false),
 
+    /// The last `workspacev2` event: the workspace switched to, and the
+    /// monotonic time (ns) it arrived. Hyprland posts it as it starts the
+    /// switch, so it is when Hyprland's slide begins; the watcher's
+    /// snapshot of the new workspace comes up to a tick (16ms) later.
+    /// The time is stored before the id, and read between two reads of
+    /// the id, so a reader never pairs one switch's id with another's time.
+    ws_event_id: std.atomic.Value(i64) = .init(0),
+    ws_event_ns: std.atomic.Value(u64) = .init(0),
+
     /// Set when Hyprland reloaded its config. The config Lua state is
     /// recreated on reload, killing the watcher — the main loop reinstalls.
     config_dirty: std.atomic.Value(bool) = .init(false),
@@ -177,6 +186,15 @@ pub const HyprEvents = struct {
             .x = @bitCast(@as(u32, @truncate(packed_xy >> 32))),
             .y = @bitCast(@as(u32, @truncate(packed_xy))),
         };
+    }
+
+    /// When the switch to workspace `id` arrived (monotonic ns), if the
+    /// last `workspacev2` event was that switch.
+    pub fn workspaceEventNs(self: *const HyprEvents, id: i64) ?u64 {
+        const before = self.ws_event_id.load(.acquire);
+        const ns = self.ws_event_ns.load(.acquire);
+        if (self.ws_event_id.load(.acquire) != before or before != id or ns == 0) return null;
+        return ns;
     }
 
     pub fn snapshotGen(self: *const HyprEvents) u64 {
@@ -315,6 +333,15 @@ fn handleLine(self: *HyprEvents, line: []const u8) void {
             self.monitor_dirty.store(true, .release);
             return;
         }
+    }
+
+    if (std.mem.eql(u8, evt, "workspacev2")) {
+        // data: id,name
+        const comma = std.mem.indexOfScalar(u8, data, ',') orelse data.len;
+        const id = std.fmt.parseInt(i64, data[0..comma], 10) catch return;
+        self.ws_event_ns.store(iohelp.nowNs(), .release);
+        self.ws_event_id.store(id, .release);
+        return;
     }
 
     if (std.mem.eql(u8, evt, "configreloaded")) {
@@ -660,6 +687,22 @@ test "handleLine foreign custom events are ignored" {
     handleLine(&ev, "custom>>somebody-elses-event");
     handleLine(&ev, "custom>>hg:unknown:x");
     try std.testing.expectEqual(@as(u64, 0), ev.snapshotGen());
+}
+
+test "handleLine workspacev2 records when the switch began, for that workspace only" {
+    var ev = testEvents();
+    try std.testing.expect(ev.workspaceEventNs(5) == null);
+    handleLine(&ev, "workspacev2>>5,coding");
+    const ns = ev.workspaceEventNs(5) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ns > 0);
+    try std.testing.expect(ev.workspaceEventNs(6) == null);
+    // A special workspace's negative id parses too, and replaces it.
+    handleLine(&ev, "workspacev2>>-98,special:scratch");
+    try std.testing.expect(ev.workspaceEventNs(5) == null);
+    try std.testing.expect(ev.workspaceEventNs(-98) != null);
+    // Not a dirty event.
+    const d = ev.takeDirty();
+    try std.testing.expect(!d.monitor and !d.config);
 }
 
 test "handleLine monitoraddedv2 only dirties monitor" {

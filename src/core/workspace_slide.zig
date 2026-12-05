@@ -84,6 +84,17 @@ pub const WorkspaceSlide = struct {
         return .slide;
     }
 
+    /// Start the running slide at `time` instead, when that is earlier:
+    /// when it is known that Hyprland began the switch before it was
+    /// noticed. Never more than `max_backdate` back, so a stale time can
+    /// not skip a slide.
+    pub fn backdate(self: *WorkspaceSlide, time: f64) void {
+        if (!self.active) return;
+        if (time < self.start and self.start - time <= max_backdate) self.start = time;
+    }
+
+    pub const max_backdate: f64 = 0.15;
+
     /// Current camera offset in layout space (positive x = right,
     /// positive y = down; the caller flips sign for the GL y-up axis),
     /// or null when no slide is running. Applied uniformly to every
@@ -355,4 +366,19 @@ test "progress reports settling and 1.0 when idle" {
     try std.testing.expectEqual(@as(f32, 1.0), ws.progress(0.0));
     _ = ws.noteWorkspace(2, 10.0);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), ws.progress(10.5), 0.001);
+}
+
+test "backdate starts a running slide earlier, within limits" {
+    var sl = WorkspaceSlide{ .ease = .{ .cubic_bezier = .{ 0.0, 0.0, 1.0, 1.0 } }, .duration = 0.4 };
+    sl.seed(1);
+    sl.backdate(9.0); // no slide running: nothing to do
+    try std.testing.expectEqual(Change.slide, sl.noteWorkspace(2, 10.0));
+    sl.backdate(9.99);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.99), sl.start, 1e-9);
+    // Later, or further back than a switch can have been missed by: kept.
+    sl.backdate(10.5);
+    sl.backdate(9.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.99), sl.start, 1e-9);
+    // A linear slide 10ms in has moved 10/400 of the way.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.975 * 1000.0), sl.sample(10.0, 1000.0).?, 0.5);
 }

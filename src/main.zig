@@ -538,6 +538,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     if (ws_change != .none) workspace_switches +%= 1;
                     switch (ws_change) {
                         .slide => {
+                            // Hyprland began its slide when it posted
+                            // workspacev2, up to a watcher tick before
+                            // this snapshot told us; start ours then too.
+                            if (events.workspaceEventNs(cached_snapshot.workspace_id)) |ns| {
+                                if (ns >= timer.start_ns)
+                                    slide.backdate(@as(f64, @floatFromInt(ns - timer.start_ns)) / 1_000_000_000.0);
+                            }
                             strip.captureOutgoing(&outgoing, &prev_snapshot, slide.dir);
                             log.debug("slide: ws {d} -> {d}, {d} outgoing windows", .{ prev_snapshot.workspace_id, cached_snapshot.workspace_id, outgoing.count });
                         },
@@ -576,8 +583,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // Sample the camera once per frame (it self-deactivates when
             // the easing settles); the focused-window rect and the strip
             // below reuse the same offset.
+            // A frame drawn now is shown on the compositor's next refresh:
+            // sample window animations, and the workspace slide, for that
+            // moment, which is where Hyprland will have them.
+            if (dt > 0 and dt < 0.1) frame_period += (@as(f64, dt) - frame_period) * 0.1;
+            const present_time = time_f64 + frame_period;
+
             const span: f32 = if (slide.axis == .vertical) r.height else r.width;
-            const camera = slide.sample(time_f64, span);
+            const camera = slide.sample(present_time, span);
             // Settled: swap the outgoing set back for the normal strip on
             // the next frame.
             if (camera == null and slide_was_active) strip_dirty = true;
@@ -586,10 +599,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // While sliding, keep iWindow tracking the focused window's
             // slid-in position instead of pre-snapping to where it will
             // come to rest (focus always lives on the active workspace).
-            // A frame drawn now is shown on the compositor's next refresh:
-            // sample window animations for that moment.
-            if (dt > 0 and dt < 0.1) frame_period += (@as(f64, dt) - frame_period) * 0.1;
-            const present_time = time_f64 + frame_period;
 
             var raw_focus_win = cached_raw_win;
             {
@@ -637,7 +646,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 .focused_title = cached_focused_title,
                 .focused_title_len = cached_focused_title_len,
                 .palette = r.palette(),
-                .workspace_slide = slide.progress(time_f64),
+                .workspace_slide = slide.progress(present_time),
                 .workspace_switches = workspace_switches,
                 .closed_windows = events.drainClosed(&closed_tail, &closed_buf),
             });
