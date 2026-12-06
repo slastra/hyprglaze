@@ -3,7 +3,7 @@
 Wayland shader wallpaper daemon for Hyprland that reacts to your windows, cursor, and music.
 
 
-https://github.com/user-attachments/assets/5eb43773-07c5-4cc6-905c-358fdd956964
+https://github.com/user-attachments/assets/570305f9-8db9-4dda-9ad8-cbc2bcdca8b5
 
 
 hyprglaze renders GLSL shaders and modular effects on the background layer. The wallpaper knows what is happening above it: window geometry, focus, cursor position, and system audio all feed the shaders in real time.
