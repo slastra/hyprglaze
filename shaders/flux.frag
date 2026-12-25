@@ -37,7 +37,7 @@ float focusOf(int i) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14);
+    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14));
     vec3 north = (iPaletteSize > 1) ? iPalette[1] : vec3(0.92, 0.43, 0.57);
     vec3 south = (iPaletteSize > 4) ? iPalette[4] : vec3(0.36, 0.62, 0.78);
 

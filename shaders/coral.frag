@@ -91,7 +91,7 @@ float nearFocus(vec2 fc) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14);
+    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.1, 0.09, 0.14));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.88, 0.87, 0.96);
     vec3 warm = (iPaletteSize > 1) ? iPalette[1] : vec3(0.92, 0.43, 0.57);
     vec3 cool = (iPaletteSize > 6) ? iPalette[6] : vec3(0.61, 0.81, 0.85);

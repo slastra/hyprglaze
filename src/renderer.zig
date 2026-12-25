@@ -16,6 +16,7 @@
 //!   loop waits on a frame callback; see `prime`.
 
 const std = @import("std");
+const c = @import("c");
 const iohelp = @import("core/io_helper.zig");
 const wayland = @import("core/wayland.zig");
 const egl_mod = @import("core/egl.zig");
@@ -36,6 +37,12 @@ pub const Scene = struct {
     trans: *const transition.TransitionState,
     windows: *const [hypr.max_visible_windows]WindowRect,
     window_count: u8,
+};
+
+const CachedImage = struct {
+    pixels: []u8,
+    w: c_int,
+    h: c_int,
 };
 
 pub const Renderer = struct {
@@ -71,6 +78,13 @@ pub const Renderer = struct {
     rects_stale: bool = false,
     /// Bounded retries for a failed effect resize; see `resize`.
     resize_retries: u8 = 0,
+
+    wallpaper_tex: c.GLuint = 0,
+    wallpaper_w: f32 = 0,
+    wallpaper_h: f32 = 0,
+    wallpaper_path: ?[]u8 = null,
+    wallpaper_context: ?[]u8 = null,
+    image_cache: std.StringHashMapUnmanaged(CachedImage) = .{},
 
     /// Build the pipeline on a configured surface with an EGL window: the
     /// context, the effect at the real buffer size, and the shader. main has
@@ -137,6 +151,16 @@ pub const Renderer = struct {
     pub fn deinit(self: *Renderer) void {
         self.release();
         self.allocator.free(self.shader_path);
+        if (self.wallpaper_path) |p| self.allocator.free(p);
+        self.wallpaper_path = null;
+        if (self.wallpaper_context) |p| self.allocator.free(p);
+        self.wallpaper_context = null;
+        var it = self.image_cache.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.pixels);
+        }
+        self.image_cache.deinit(self.allocator);
     }
 
     /// The running effect. Only valid while the pipeline is built, which is
@@ -158,6 +182,10 @@ pub const Renderer = struct {
         if (self.effect) |*e| e.deinit();
         self.effect = null;
         if (self.gl_live) {
+            if (self.wallpaper_tex != 0) {
+                c.glDeleteTextures(1, &self.wallpaper_tex);
+                self.wallpaper_tex = 0;
+            }
             self.prog.deinit();
             self.egl.deinit();
             self.gl_live = false;
@@ -215,6 +243,31 @@ pub const Renderer = struct {
 
         self.effect = fresh;
         self.effect.?.upload(&self.prog);
+
+        // reload wallpaper texture for the new GL context
+        if (self.wallpaper_path) |wp| {
+            const keep = self.allocator.dupe(u8, wp) catch {
+                self.wallpaper_path = null;
+                return;
+            };
+            defer self.allocator.free(keep);
+            const keep_ctx = if (self.wallpaper_context) |cctx| self.allocator.dupe(u8, cctx) catch null else null;
+            defer if (keep_ctx) |cctx| self.allocator.free(cctx);
+            // force reload: clear tex/path state but keep keep
+            self.wallpaper_tex = 0;
+            const old = self.wallpaper_path;
+            const old_ctx = self.wallpaper_context;
+            self.wallpaper_path = null;
+            self.wallpaper_context = null;
+            self.loadWallpaper(keep, keep_ctx orelse "global") catch {
+                // restore path for future retry
+                self.wallpaper_path = old;
+                self.wallpaper_context = old_ctx;
+                return;
+            };
+            if (old) |o| self.allocator.free(o);
+            if (old_ctx) |o| self.allocator.free(o);
+        }
     }
 
     /// First frame on a fresh surface: draw and swap BEFORE waiting on a
@@ -266,6 +319,10 @@ pub const Renderer = struct {
             .prev_index = prev_index,
             .fade = fade,
             .fade_bg = self.fadeBg(),
+            .has_wallpaper = self.wallpaper_tex != 0,
+            .wallpaper_tex = self.wallpaper_tex,
+            .wallpaper_w = self.wallpaper_w,
+            .wallpaper_h = self.wallpaper_h,
         });
     }
 
@@ -336,6 +393,227 @@ pub const Renderer = struct {
         if (self.effect) |*old| old.deinit();
         self.effect = fresh;
         self.effect_name = fresh.cliNameOf();
+    }
+
+    fn resolvePath(self: *Renderer, path: []const u8) ![]u8 {
+        if (path.len == 0) return error.EmptyPath;
+        if (path[0] == '~') {
+            const home_z = std.c.getenv("HOME") orelse return error.NoHome;
+            const home = std.mem.span(home_z);
+            if (path.len == 1) return try self.allocator.dupe(u8, home);
+            if (path[1] == '/') return try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ home, path[1..] });
+        }
+        if (std.fs.path.isAbsolute(path)) return try self.allocator.dupe(u8, path);
+        const base = std.fs.path.dirname(self.cfg.config_path) orelse ".";
+        return try std.fs.path.join(self.allocator, &.{ base, path });
+    }
+
+    fn clearWallpaper(self: *Renderer) void {
+        if (self.wallpaper_tex != 0) {
+            c.glDeleteTextures(1, &self.wallpaper_tex);
+            self.wallpaper_tex = 0;
+        }
+        self.wallpaper_w = 0;
+        self.wallpaper_h = 0;
+        if (self.wallpaper_path) |p| {
+            self.allocator.free(p);
+            self.wallpaper_path = null;
+        }
+        if (self.wallpaper_context) |p| {
+            self.allocator.free(p);
+            self.wallpaper_context = null;
+        }
+    }
+
+    fn getOrDecodeImage(self: *Renderer, path: []const u8) !CachedImage {
+        if (self.image_cache.get(path)) |img| return img;
+
+        var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (path.len >= path_z_buf.len) return error.PathTooLong;
+        @memcpy(path_z_buf[0..path.len], path);
+        path_z_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&path_z_buf);
+
+        var w: c_int = 0;
+        var h: c_int = 0;
+        var n: c_int = 0;
+        c.stbi_set_flip_vertically_on_load(0);
+        const pixels = c.stbi_load(path_z, &w, &h, &n, 4);
+        if (pixels == null) {
+            log.warn("failed to decode image '{s}'", .{path});
+            return error.WallpaperLoadFailed;
+        }
+        defer c.stbi_image_free(pixels);
+
+        if (w <= 0 or h <= 0) return error.WallpaperLoadFailed;
+        const size: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
+        const copy = try self.allocator.alloc(u8, size);
+        errdefer self.allocator.free(copy);
+        @memcpy(copy, @as([*]const u8, @ptrCast(pixels))[0..size]);
+
+        const key = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(key);
+        const img = CachedImage{ .pixels = copy, .w = w, .h = h };
+        try self.image_cache.put(self.allocator, key, img);
+        log.info("image cached: {s} ({d}x{d})", .{ path, w, h });
+        return img;
+    }
+
+    pub fn preloadWallpapersFromConfig(self: *Renderer) void {
+        // Preload only wallpapers selected for configured workspaces/global.
+        self.preloadWallpaperPath(self.cfg.wallpaper, "global");
+
+        // Preload common workspaces (covers folder-per-workspace selection).
+        var i: i64 = 1;
+        while (i <= 12) : (i += 1) {
+            var buf: [16]u8 = undefined;
+            const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch continue;
+            const eff = config_mod.effectiveForWorkspace(self.cfg, i);
+            self.preloadWallpaperPath(eff.wallpaper, key);
+        }
+    }
+
+    fn preloadWallpaperPath(self: *Renderer, maybe_path: ?[]const u8, context_key: []const u8) void {
+        const path = maybe_path orelse return;
+        if (path.len == 0) return;
+        const resolved = self.resolvePath(path) catch return;
+        defer self.allocator.free(resolved);
+
+        // Directory: preload only the selected image for this context.
+        if (std.Io.Dir.cwd().openDir(iohelp.io(), resolved, .{ .iterate = true })) |d| {
+            var dir = d;
+            dir.close(iohelp.io());
+            const picked = self.pickWallpaperFromDir(resolved, path, context_key) catch return;
+            defer self.allocator.free(picked);
+            _ = self.getOrDecodeImage(picked) catch {};
+            return;
+        } else |_| {}
+
+        _ = self.getOrDecodeImage(resolved) catch {};
+    }
+
+    fn isImageFile(name: []const u8) bool {
+        const ext = std.fs.path.extension(name);
+        const e = ext;
+        return std.ascii.eqlIgnoreCase(e, ".jpg") or std.ascii.eqlIgnoreCase(e, ".jpeg") or
+            std.ascii.eqlIgnoreCase(e, ".png") or std.ascii.eqlIgnoreCase(e, ".webp") or
+            std.ascii.eqlIgnoreCase(e, ".bmp");
+    }
+
+    fn pickWallpaperFromDir(self: *Renderer, dir_path: []const u8, original_path: []const u8, context_key: []const u8) ![]u8 {
+        var dir = try std.Io.Dir.cwd().openDir(iohelp.io(), dir_path, .{ .iterate = true });
+        defer dir.close(iohelp.io());
+
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| self.allocator.free(n);
+            names.deinit(self.allocator);
+        }
+
+        var it = dir.iterate();
+        while (try it.next(iohelp.io())) |entry| {
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            if (entry.kind != .file) continue;
+            if (!isImageFile(entry.name)) continue;
+            const duped = try self.allocator.dupe(u8, entry.name);
+            try names.append(self.allocator, duped);
+        }
+        if (names.items.len == 0) return error.NoWallpapersInDir;
+
+        // Sort for stable ordering.
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.ascii.orderIgnoreCase(a, b) == .lt;
+            }
+        }.lessThan);
+
+        // Session-stable random selection (same across instances in same Hyprland session).
+        const sig = std.mem.span(std.c.getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse "nosig");
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(sig);
+        hasher.update("|");
+        hasher.update(original_path);
+        hasher.update("|");
+        hasher.update(context_key);
+        const h = hasher.final();
+        const idx = @as(usize, @intCast(h % @as(u64, @intCast(names.items.len))));
+        return try std.fs.path.join(self.allocator, &.{ dir_path, names.items[idx] });
+    }
+
+    fn loadWallpaper(self: *Renderer, path: []const u8, context_key: []const u8) !void {
+        // no-op if same path+context already loaded
+        if (self.wallpaper_path) |p| {
+            if (std.mem.eql(u8, p, path) and self.wallpaper_tex != 0) {
+                if (self.wallpaper_context) |ck| {
+                    if (std.mem.eql(u8, ck, context_key)) return;
+                }
+            }
+        }
+
+        const resolved = self.resolvePath(path) catch |err| {
+            log.warn("wallpaper path resolve failed for '{s}': {}", .{ path, err });
+            return err;
+        };
+        defer self.allocator.free(resolved);
+
+        // If directory, pick an image from it (session-stable random).
+        const actual_path = blk: {
+            if (std.Io.Dir.cwd().openDir(iohelp.io(), resolved, .{ .iterate = true })) |d| {
+                var dd = d;
+                dd.close(iohelp.io());
+                const picked = self.pickWallpaperFromDir(resolved, path, context_key) catch |err| {
+                    log.warn("wallpaper dir pick failed for '{s}': {}", .{ resolved, err });
+                    return err;
+                };
+                break :blk picked;
+            } else |_| {}
+            break :blk try self.allocator.dupe(u8, resolved);
+        };
+        defer self.allocator.free(actual_path);
+
+        const img = try self.getOrDecodeImage(actual_path);
+
+        // Allocate the new path/context before touching live state so an OOM
+        // leaves the current wallpaper intact.
+        const new_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(new_path);
+        const new_ctx = try self.allocator.dupe(u8, context_key);
+        errdefer self.allocator.free(new_ctx);
+
+        var tex: c.GLuint = 0;
+        c.glGenTextures(1, &tex);
+        if (tex == 0) return error.TextureCreateFailed;
+        c.glBindTexture(c.GL_TEXTURE_2D, tex);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA, img.w, img.h, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, img.pixels.ptr);
+        c.glBindTexture(c.GL_TEXTURE_2D, 0);
+
+        if (self.wallpaper_tex != 0) c.glDeleteTextures(1, &self.wallpaper_tex);
+        self.wallpaper_tex = tex;
+        self.wallpaper_w = @floatFromInt(img.w);
+        self.wallpaper_h = @floatFromInt(img.h);
+        if (self.wallpaper_path) |old| self.allocator.free(old);
+        self.wallpaper_path = new_path;
+        if (self.wallpaper_context) |old| self.allocator.free(old);
+        self.wallpaper_context = new_ctx;
+        log.info("wallpaper loaded: {s} ({d}x{d})", .{ actual_path, img.w, img.h });
+    }
+
+    pub fn setWallpaper(self: *Renderer, path: ?[]const u8, context_key: []const u8) void {
+        if (path) |p| {
+            if (p.len == 0) {
+                self.clearWallpaper();
+                return;
+            }
+            self.loadWallpaper(p, context_key) catch |err| {
+                log.warn("wallpaper load failed for '{s}': {}", .{ p, err });
+            };
+        } else {
+            self.clearWallpaper();
+        }
     }
 
     /// Apply the renderer half of a config reload: theme, effect (always

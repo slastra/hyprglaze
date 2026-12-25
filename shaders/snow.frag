@@ -52,7 +52,7 @@ void main() {
 
     // The theme's background, with the faint light snow throws up from
     // the ground on a winter night.
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.03, 0.035, 0.05);
+    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.03, 0.035, 0.05));
     float glow = pow(1.0 - uv.y, 2.5);
     vec3 col = bg + (iSnowInk - bg) * 0.045 * glow;
 

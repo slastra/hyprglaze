@@ -171,6 +171,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var r = try renderer_mod.Renderer.init(allocator, &cfg, &wl, pal, shader_path_expanded, frag_source);
     defer r.deinit();
+    r.preloadWallpapersFromConfig();
 
     log.info("entering render loop", .{});
 
@@ -280,6 +281,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // startup animates rather than reading as a newly seen window.
     strip.noteWindowGoals(&win_anims, &cached_snapshot, 0);
     slide.seed(cached_snapshot.workspace_id);
+    applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
+        log.warn("workspace config apply failed: {}", .{err});
+    };
 
     const initial_cursor = events.cursorPos();
     const seed_cursor = geometry.toGlPoint(
@@ -447,11 +451,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (config_watcher) |*cw| {
             if (cw.poll()) {
                 log.info("config changed, reloading", .{});
-                reloadConfig(allocator, &cfg, &r, &trans, mon.outputName()) catch |err| {
+                reloadConfig(allocator, &cfg, &trans, mon.outputName()) catch |err| {
                     log.warn("reload failed: {}", .{err});
                 };
                 configureSlide(&slide, detected.workspace, &cfg);
                 configureWindowAnim(&win_anims, detected.window, &cfg);
+                applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
+                    log.warn("workspace config apply failed: {}", .{err});
+                };
             }
         }
 
@@ -557,6 +564,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         // snap — never glide across a workspace boundary.
                         .snap => force_snap = true,
                         .none => {},
+                    }
+                    if (ws_change != .none) {
+                        applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
+                            log.warn("workspace config apply failed: {}", .{err});
+                        };
                     }
                 }
                 const raw = strip.deriveRawState(
@@ -885,12 +897,11 @@ fn applyCliOverrides(allocator: std.mem.Allocator, loaded: config_mod.Config, cl
     return cfg;
 }
 
-/// Hot-reload the TOML config. The renderer applies theme, effect and shader;
-/// the transition settings apply here. `cfg` is replaced only on success.
+/// Hot-reload the TOML config. Replaces global defaults only; caller applies
+/// the effective per-workspace config afterwards.
 fn reloadConfig(
     allocator: std.mem.Allocator,
     cfg: *config_mod.Config,
-    r: *renderer_mod.Renderer,
     trans: *transition.TransitionState,
     active_output: []const u8,
 ) !void {
@@ -911,10 +922,55 @@ fn reloadConfig(
             log.warn("output changed to '{s}' — restart hyprglaze to apply", .{want});
     }
 
-    try r.applyConfig(cfg, &new_cfg);
-
     config_mod.deinit(cfg, allocator);
     cfg.* = new_cfg;
+}
+
+/// Apply per-workspace effect/shader/theme/wallpaper overrides (fallback to global).
+/// `cfg` holds the global defaults (not mutated).
+fn applyWorkspaceConfig(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    ws_id: i64,
+) !void {
+    const eff = config_mod.effectiveForWorkspace(cfg, ws_id);
+
+    const resolved_shader = try config_mod.expandHome(allocator, eff.shader);
+    defer allocator.free(resolved_shader);
+
+    const effect_same = std.mem.eql(u8, r.effect_name, eff.effect);
+    const shader_same = std.mem.eql(u8, r.shader_path, resolved_shader);
+    const theme_same = blk: {
+        const cur = if (r.pal) |*p| p.themeName() else null;
+        if (cur == null and eff.theme == null) break :blk true;
+        if (cur == null or eff.theme == null) break :blk false;
+        break :blk std.ascii.eqlIgnoreCase(cur.?, eff.theme.?);
+    };
+    const wp_same = blk: {
+        const cur = r.wallpaper_path;
+        if (cur == null and eff.wallpaper == null) break :blk true;
+        if (cur == null or eff.wallpaper == null) break :blk false;
+        break :blk std.mem.eql(u8, cur.?, eff.wallpaper.?);
+    };
+    if (effect_same and shader_same and theme_same and wp_same) return;
+
+    var new_cfg = cfg.*;
+    new_cfg.effect = eff.effect;
+    new_cfg.shader = resolved_shader;
+    new_cfg.theme = eff.theme;
+    new_cfg.wallpaper = eff.wallpaper;
+
+    var old_cfg = cfg.*;
+    old_cfg.effect = r.effect_name;
+    old_cfg.shader = r.shader_path;
+    old_cfg.theme = if (r.pal) |*p| p.themeName() else null;
+    old_cfg.wallpaper = r.wallpaper_path;
+
+    try r.applyConfig(&old_cfg, &new_cfg);
+    var ws_buf: [16]u8 = undefined;
+    const ws_key = std.fmt.bufPrint(&ws_buf, "{d}", .{ws_id}) catch "0";
+    r.setWallpaper(eff.wallpaper, ws_key);
 }
 
 fn sceneOf(

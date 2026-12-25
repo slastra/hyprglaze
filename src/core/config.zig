@@ -78,6 +78,7 @@ pub const Config = struct {
     effect: []const u8,
     shader: []const u8,
     theme: ?[]const u8,
+    wallpaper: ?[]const u8 = null,
     /// `output` — name of the monitor to render on, as reported by
     /// `hyprctl monitors`. null = the focused monitor at startup. Bound when
     /// the layer surface is created, so a change needs a restart.
@@ -190,15 +191,20 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8, source_path: []cons
     errdefer allocator.free(effect_dup);
     const shader_dup = try allocator.dupe(u8, shader_str);
     errdefer allocator.free(shader_dup);
+    const wallpaper_str = if (t.get("wallpaper")) |v| (if (v == .string) v.string else null) else null;
+
     const theme_dup = if (theme_str) |ts| try allocator.dupe(u8, ts) else null;
     errdefer if (theme_dup) |td| allocator.free(td);
     const output_dup = if (output_str) |os| try allocator.dupe(u8, os) else null;
     errdefer if (output_dup) |od| allocator.free(od);
+    const wallpaper_dup = if (wallpaper_str) |ws| try allocator.dupe(u8, ws) else null;
+    errdefer if (wallpaper_dup) |wd| allocator.free(wd);
 
     return .{
         .effect = effect_dup,
         .shader = shader_dup,
         .theme = theme_dup,
+        .wallpaper = wallpaper_dup,
         .output = output_dup,
         .output_wait = @max(0.0, output_wait),
         .output_wait_set = t.get("output_wait") != null,
@@ -269,10 +275,72 @@ fn effectParamsFromTable(table: ?toml.Table, section: []const u8) EffectParams {
     return EffectParams.empty;
 }
 
+pub const WorkspaceOverride = struct {
+    effect: ?[]const u8 = null,
+    shader: ?[]const u8 = null,
+    theme: ?[]const u8 = null,
+    wallpaper: ?[]const u8 = null,
+};
+
+/// Resolve per-workspace overrides. Supports `[workspace.<id>]` or
+/// `[workspaces.<id>]` tables with optional `effect`, `shader`, `theme` keys.
+pub fn workspaceOverride(cfg: *const Config, ws_id: i64) WorkspaceOverride {
+    const root = cfg.raw_table orelse return .{};
+    var id_buf: [16]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{ws_id}) catch return .{};
+
+    const ws_table = blk: {
+        if (root.get("workspace")) |v| {
+            if (v == .table) break :blk v.table.*;
+        }
+        if (root.get("workspaces")) |v| {
+            if (v == .table) break :blk v.table.*;
+        }
+        return .{};
+    };
+
+    const entry = ws_table.get(id_str) orelse return .{};
+    if (entry != .table) return .{};
+    const t = entry.table.*;
+
+    const getStr = struct {
+        fn f(tab: toml.Table, key: []const u8) ?[]const u8 {
+            const val = tab.get(key) orelse return null;
+            return if (val == .string) val.string else null;
+        }
+    }.f;
+
+    return .{
+        .effect = getStr(t, "effect"),
+        .shader = getStr(t, "shader"),
+        .theme = getStr(t, "theme"),
+        .wallpaper = getStr(t, "wallpaper"),
+    };
+}
+
+/// Effective values for a workspace (falls back to global config).
+pub const EffectiveConfig = struct {
+    effect: []const u8,
+    shader: []const u8,
+    theme: ?[]const u8,
+    wallpaper: ?[]const u8,
+};
+
+pub fn effectiveForWorkspace(cfg: *const Config, ws_id: i64) EffectiveConfig {
+    const ov = workspaceOverride(cfg, ws_id);
+    return .{
+        .effect = ov.effect orelse cfg.effect,
+        .shader = ov.shader orelse cfg.shader,
+        .theme = ov.theme orelse cfg.theme,
+        .wallpaper = ov.wallpaper orelse cfg.wallpaper,
+    };
+}
+
 pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
     allocator.free(self.effect);
     if (self.shader.len > 0) allocator.free(self.shader);
     if (self.theme) |t2| allocator.free(t2);
+    if (self.wallpaper) |w| allocator.free(w);
     if (self.output) |o| allocator.free(o);
     allocator.free(self.config_path);
     if (self.raw_arena) |*arena| arena.deinit();

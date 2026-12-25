@@ -43,6 +43,9 @@ pub const ShaderProgram = struct {
     i_palette_size: c.GLint,
     i_palette_bg: c.GLint,
     i_palette_fg: c.GLint,
+    i_wallpaper: c.GLint,
+    i_wallpaper_size: c.GLint,
+    i_has_wallpaper: c.GLint,
 
     pub fn init(frag_source: [:0]const u8) !ShaderProgram {
         // Compile vertex shader
@@ -60,8 +63,35 @@ pub const ShaderProgram = struct {
         if (frag == 0) return error.CreateFragmentShaderFailed;
         defer c.glDeleteShader(frag);
 
-        const frag_src_ptr: [*:0]const u8 = frag_source.ptr;
-        const frag_src: [*c]const [*c]const u8 = @ptrCast(&frag_src_ptr);
+        // Inject wallpaper uniforms after precision line (or after #version).
+        const wallpaper_prelude =
+            "uniform sampler2D iWallpaper;\n" ++
+            "uniform vec2 iWallpaperSize;\n" ++
+            "uniform int iHasWallpaper;\n";
+        const frag_full = blk: {
+            const insert_pos: usize = pos: {
+                if (std.mem.indexOf(u8, frag_source, "#version")) |ver_pos| {
+                    const ver_nl = std.mem.indexOfPos(u8, frag_source, ver_pos, "\n") orelse break :pos 0;
+                    // Prefer after precision declaration (GLES requires precision before float types).
+                    if (std.mem.indexOfPos(u8, frag_source, ver_nl + 1, "precision")) |p_pos| {
+                        if (std.mem.indexOfPos(u8, frag_source, p_pos, "\n")) |p_nl| {
+                            break :pos p_nl + 1;
+                        }
+                    }
+                    break :pos ver_nl + 1;
+                }
+                break :pos 0;
+            };
+            const out = try std.heap.page_allocator.alloc(u8, frag_source.len + wallpaper_prelude.len + 1);
+            @memcpy(out[0..insert_pos], frag_source[0..insert_pos]);
+            @memcpy(out[insert_pos .. insert_pos + wallpaper_prelude.len], wallpaper_prelude);
+            @memcpy(out[insert_pos + wallpaper_prelude.len .. out.len - 1], frag_source[insert_pos..]);
+            out[out.len - 1] = 0;
+            break :blk out;
+        };
+        defer std.heap.page_allocator.free(frag_full);
+        const frag_src_z: [*:0]const u8 = @ptrCast(frag_full.ptr);
+        const frag_src: [*c]const [*c]const u8 = @ptrCast(&frag_src_z);
         c.glShaderSource(frag, 1, frag_src, null);
         c.glCompileShader(frag);
         try checkShaderCompile(frag, "fragment");
@@ -124,6 +154,9 @@ pub const ShaderProgram = struct {
             .i_palette_size = c.glGetUniformLocation(program, "iPaletteSize"),
             .i_palette_bg = c.glGetUniformLocation(program, "iPaletteBg"),
             .i_palette_fg = c.glGetUniformLocation(program, "iPaletteFg"),
+            .i_wallpaper = c.glGetUniformLocation(program, "iWallpaper"),
+            .i_wallpaper_size = c.glGetUniformLocation(program, "iWallpaperSize"),
+            .i_has_wallpaper = c.glGetUniformLocation(program, "iHasWallpaper"),
         };
     }
 
@@ -173,6 +206,10 @@ pub const ShaderProgram = struct {
         /// with a constant alpha, so every shader fades without knowing.
         fade: f32 = 1.0,
         fade_bg: [3]f32 = .{ 0.02, 0.02, 0.02 },
+        has_wallpaper: bool = false,
+        wallpaper_tex: c.GLuint = 0,
+        wallpaper_w: f32 = 0,
+        wallpaper_h: f32 = 0,
     };
 
     pub fn draw(self: *const ShaderProgram, u: FrameUniforms) void {
@@ -212,6 +249,17 @@ pub const ShaderProgram = struct {
         if (self.i_window_count >= 0)
             c.glUniform1i(self.i_window_count, @intCast(u.window_count));
 
+        // Wallpaper (optional): bind to texture unit 3.
+        if (self.i_wallpaper >= 0) {
+            c.glActiveTexture(c.GL_TEXTURE3);
+            c.glBindTexture(c.GL_TEXTURE_2D, if (u.has_wallpaper) u.wallpaper_tex else 0);
+            c.glUniform1i(self.i_wallpaper, 3);
+        }
+        if (self.i_wallpaper_size >= 0)
+            c.glUniform2f(self.i_wallpaper_size, u.wallpaper_w, u.wallpaper_h);
+        if (self.i_has_wallpaper >= 0)
+            c.glUniform1i(self.i_has_wallpaper, if (u.has_wallpaper) @as(c_int, 1) else @as(c_int, 0));
+
         // Constant-alpha blend rather than SRC_ALPHA: the fragment alpha is
         // whatever the shader wrote (buddy passes a sprite's through), and
         // the fade must not depend on it. Effects that blend in their own
@@ -224,6 +272,12 @@ pub const ShaderProgram = struct {
         }
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
         if (fading) c.glDisable(c.GL_BLEND);
+
+        if (self.i_wallpaper >= 0) {
+            c.glActiveTexture(c.GL_TEXTURE3);
+            c.glBindTexture(c.GL_TEXTURE_2D, 0);
+            c.glActiveTexture(c.GL_TEXTURE0);
+        }
     }
 
     /// Idempotent: glDelete* on handle 0 is a spec'd no-op, and handles
