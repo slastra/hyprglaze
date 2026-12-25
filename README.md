@@ -80,11 +80,15 @@ zig build run
 ```
 
 To install system-wide (binary, shaders, sprite sheet and the systemd user
-units, the same layout as the package):
+units):
 
 ```
-sudo zig build --release=safe --prefix /usr
+sudo zig build --release=safe --prefix /usr/local
 ```
+
+Use `--prefix /usr` for distro/package installs. For another prefix, add
+`<prefix>/share` to `XDG_DATA_DIRS` so the runtime finds the shaders and
+sprites.
 
 ## Usage
 

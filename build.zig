@@ -76,7 +76,7 @@ pub fn build(b: *std.Build) void {
 
     // Runtime data, laid out as the daemon looks for it: shaders and sprites
     // under share/hyprglaze (its fallback after the CWD), and the systemd
-    // user units. `zig build --prefix /usr` is then the whole install.
+    // user units. `zig build --prefix /usr/local` is then the whole install.
     b.installDirectory(.{
         .source_dir = b.path("shaders"),
         .install_dir = .prefix,
