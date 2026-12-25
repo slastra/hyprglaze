@@ -25,6 +25,46 @@ pub fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+/// Wall-clock nanoseconds (CLOCK_REALTIME), comparable to file mtimes.
+pub fn nowRealtimeNs() i128 {
+    var ts: Timespec = .{ .sec = 0, .nsec = 0 };
+    _ = clock_gettime(0, &ts); // CLOCK_REALTIME
+    return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+}
+
+pub const StatInfo = struct {
+    size: u64,
+    mtime_ns: i128,
+};
+
+/// Thread-safe path stat (statx). Used by background decode/preload workers
+/// so they never touch the process-global single-threaded Io instance.
+pub fn statPath(path: []const u8) ?StatInfo {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&buf);
+    var stx: std.os.linux.Statx = undefined;
+    const mask = std.os.linux.STATX{ .SIZE = true, .MTIME = true };
+    if (std.c.statx(std.os.linux.AT.FDCWD, path_z, 0, mask, &stx) != 0) return null;
+    return .{
+        .size = stx.size,
+        .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + @as(i128, stx.mtime.nsec),
+    };
+}
+
+/// Thread-safe fd stat (statx with AT_EMPTY_PATH).
+pub fn statFd(fd: c_int) ?StatInfo {
+    var stx: std.os.linux.Statx = undefined;
+    const mask = std.os.linux.STATX{ .SIZE = true, .MTIME = true };
+    if (std.c.statx(fd, "", std.os.linux.AT.EMPTY_PATH, mask, &stx) != 0) return null;
+    return .{
+        .size = stx.size,
+        .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + @as(i128, stx.mtime.nsec),
+    };
+}
+
 /// Minimal monotonic timer.
 pub const Timer = struct {
     start_ns: u64,
@@ -113,16 +153,51 @@ pub fn exists(path: []const u8) bool {
     return true;
 }
 
-pub const system_data_dir = "/usr/share/hyprglaze";
+fn existsJoined(buf: *[512]u8, a: []const u8, b: []const u8, c: []const u8) ?[]const u8 {
+    const full = std.fmt.bufPrint(buf, "{s}/{s}/{s}", .{ a, b, c }) catch return null;
+    return if (exists(full)) full else null;
+}
 
 /// Resolve a shipped data file (shader, sprite): as given if it exists
-/// (relative to the CWD, or absolute), else under /usr/share/hyprglaze/.
+/// (relative to the CWD, or absolute), else under XDG/system data dirs.
 /// Null when neither exists.
 pub fn resolveDataPath(path: []const u8, buf: *[512]u8) ?[]const u8 {
     if (exists(path)) return path;
     if (std.fs.path.isAbsolute(path)) return null;
-    const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ system_data_dir, path }) catch return null;
-    return if (exists(full)) full else null;
+
+    // Explicit config/CLI overrides
+    if (resolveOverrideDir(path, buf)) |p| return p;
+
+    // XDG_DATA_HOME or ~/.local/share
+    if (std.c.getenv("XDG_DATA_HOME")) |xdg_z| {
+        const xdg = std.mem.span(xdg_z);
+        if (xdg.len > 0) {
+            if (existsJoined(buf, xdg, "hyprglaze", path)) |p| return p;
+        }
+    } else if (std.c.getenv("HOME")) |home_z| {
+        const home = std.mem.span(home_z);
+        const full = std.fmt.bufPrint(buf, "{s}/.local/share/hyprglaze/{s}", .{ home, path }) catch null;
+        if (full) |p| if (exists(p)) return p;
+    }
+
+    // XDG_DATA_DIRS (default: /usr/local/share:/usr/share)
+    const data_dirs_z = std.c.getenv("XDG_DATA_DIRS");
+    const data_dirs = if (data_dirs_z) |z| std.mem.span(z) else "/usr/local/share:/usr/share";
+    var it = std.mem.splitScalar(u8, data_dirs, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const full = std.fmt.bufPrint(buf, "{s}/hyprglaze/{s}", .{ dir, path }) catch continue;
+        if (exists(full)) return full;
+    }
+
+    // Explicit fallbacks for common prefixes.
+    const fallbacks = [_][]const u8{ "/usr/local/share", "/usr/share" };
+    for (fallbacks) |dir| {
+        const full = std.fmt.bufPrint(buf, "{s}/hyprglaze/{s}", .{ dir, path }) catch continue;
+        if (exists(full)) return full;
+    }
+
+    return null;
 }
 
 test "file helpers take relative paths" {
@@ -137,6 +212,30 @@ test "file helpers take relative paths" {
 }
 
 // libc shims, shared across modules so each one doesn't redeclare the externs.
+var shader_dir_override: ?[]const u8 = null;
+var sprite_dir_override: ?[]const u8 = null;
+
+pub fn setAssetDirs(shader_dir: ?[]const u8, sprite_dir: ?[]const u8) void {
+    shader_dir_override = shader_dir;
+    sprite_dir_override = sprite_dir;
+}
+
+fn resolveOverrideDir(path: []const u8, buf: *[512]u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, path, "shaders/")) {
+        const dir = shader_dir_override orelse return null;
+        const rest = path["shaders/".len..];
+        const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, rest }) catch return null;
+        return if (exists(full)) full else null;
+    }
+    if (std.mem.startsWith(u8, path, "sprites/")) {
+        const dir = sprite_dir_override orelse return null;
+        const rest = path["sprites/".len..];
+        const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, rest }) catch return null;
+        return if (exists(full)) full else null;
+    }
+    return null;
+}
+
 pub const libc = struct {
     pub extern "c" fn close(fd: c_int) c_int;
     pub extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;

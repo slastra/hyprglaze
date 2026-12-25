@@ -77,8 +77,11 @@ pub const EffectParams = struct {
 pub const Config = struct {
     effect: []const u8,
     shader: []const u8,
+    shader_dir: ?[]const u8 = null,
+    sprite_dir: ?[]const u8 = null,
     theme: ?[]const u8,
     wallpaper: ?[]const u8 = null,
+    preload_wallpapers: bool = true,
     /// `output` — name of the monitor to render on, as reported by
     /// `hyprctl monitors`. null = the focused monitor at startup. Bound when
     /// the layer surface is created, so a change needs a restart.
@@ -162,7 +165,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8, source_path: []cons
     const t = result.value;
 
     // Helper to read top-level string
-    const effect_name = if (t.get("effect")) |v| (if (v == .string) v.string else "particles") else "particles";
+    const effect_name = if (t.get("effect")) |v| (if (v == .string) v.string else "none") else "none";
     const shader_str = if (t.get("shader")) |v| (if (v == .string) v.string else "") else "";
     const theme_str = if (t.get("theme")) |v| (if (v == .string) v.string else null) else null;
     // Unlike the keys above, a wrong-typed `output` is not silently ignored:
@@ -192,6 +195,9 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8, source_path: []cons
     const shader_dup = try allocator.dupe(u8, shader_str);
     errdefer allocator.free(shader_dup);
     const wallpaper_str = if (t.get("wallpaper")) |v| (if (v == .string) v.string else null) else null;
+    const preload_wallpapers = if (t.get("preload_wallpapers")) |v| (if (v == .boolean) v.boolean else true) else true;
+    const shader_dir_str = if (t.get("shader_dir")) |v| (if (v == .string) v.string else null) else null;
+    const sprite_dir_str = if (t.get("sprite_dir")) |v| (if (v == .string) v.string else null) else null;
 
     const theme_dup = if (theme_str) |ts| try allocator.dupe(u8, ts) else null;
     errdefer if (theme_dup) |td| allocator.free(td);
@@ -199,12 +205,19 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8, source_path: []cons
     errdefer if (output_dup) |od| allocator.free(od);
     const wallpaper_dup = if (wallpaper_str) |ws| try allocator.dupe(u8, ws) else null;
     errdefer if (wallpaper_dup) |wd| allocator.free(wd);
+    const shader_dir_dup = if (shader_dir_str) |sd| try expandHome(allocator, sd) else null;
+    errdefer if (shader_dir_dup) |sd| allocator.free(sd);
+    const sprite_dir_dup = if (sprite_dir_str) |sd| try expandHome(allocator, sd) else null;
+    errdefer if (sprite_dir_dup) |sd| allocator.free(sd);
 
     return .{
         .effect = effect_dup,
         .shader = shader_dup,
+        .shader_dir = shader_dir_dup,
+        .sprite_dir = sprite_dir_dup,
         .theme = theme_dup,
         .wallpaper = wallpaper_dup,
+        .preload_wallpapers = preload_wallpapers,
         .output = output_dup,
         .output_wait = @max(0.0, output_wait),
         .output_wait_set = t.get("output_wait") != null,
@@ -280,10 +293,29 @@ pub const WorkspaceOverride = struct {
     shader: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     wallpaper: ?[]const u8 = null,
+    preload_wallpapers: ?bool = null,
 };
 
 /// Resolve per-workspace overrides. Supports `[workspace.<id>]` or
 /// `[workspaces.<id>]` tables with optional `effect`, `shader`, `theme` keys.
+pub fn workspaceIds(cfg: *const Config, allocator: std.mem.Allocator) ![]i64 {
+    var list: std.ArrayList(i64) = .empty;
+    errdefer list.deinit(allocator);
+    const root = cfg.raw_table orelse return try list.toOwnedSlice(allocator);
+    const ws_table = blk: {
+        if (root.get("workspace")) |v| { if (v == .table) break :blk v.table.*; }
+        if (root.get("workspaces")) |v| { if (v == .table) break :blk v.table.*; }
+        return try list.toOwnedSlice(allocator);
+    };
+    var it = ws_table.iterator();
+    while (it.next()) |entry| {
+        const id = std.fmt.parseInt(i64, entry.key_ptr.*, 10) catch continue;
+        try list.append(allocator, id);
+    }
+    std.mem.sort(i64, list.items, {}, std.sort.asc(i64));
+    return try list.toOwnedSlice(allocator);
+}
+
 pub fn workspaceOverride(cfg: *const Config, ws_id: i64) WorkspaceOverride {
     const root = cfg.raw_table orelse return .{};
     var id_buf: [16]u8 = undefined;
@@ -310,11 +342,18 @@ pub fn workspaceOverride(cfg: *const Config, ws_id: i64) WorkspaceOverride {
         }
     }.f;
 
+    const getBool = struct {
+        fn f(tab: toml.Table, key: []const u8) ?bool {
+            const val = tab.get(key) orelse return null;
+            return if (val == .boolean) val.boolean else null;
+        }
+    }.f;
     return .{
         .effect = getStr(t, "effect"),
         .shader = getStr(t, "shader"),
         .theme = getStr(t, "theme"),
         .wallpaper = getStr(t, "wallpaper"),
+        .preload_wallpapers = getBool(t, "preload_wallpapers"),
     };
 }
 
@@ -324,6 +363,7 @@ pub const EffectiveConfig = struct {
     shader: []const u8,
     theme: ?[]const u8,
     wallpaper: ?[]const u8,
+    preload_wallpapers: bool,
 };
 
 pub fn effectiveForWorkspace(cfg: *const Config, ws_id: i64) EffectiveConfig {
@@ -333,12 +373,15 @@ pub fn effectiveForWorkspace(cfg: *const Config, ws_id: i64) EffectiveConfig {
         .shader = ov.shader orelse cfg.shader,
         .theme = ov.theme orelse cfg.theme,
         .wallpaper = ov.wallpaper orelse cfg.wallpaper,
+        .preload_wallpapers = ov.preload_wallpapers orelse cfg.preload_wallpapers,
     };
 }
 
 pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
     allocator.free(self.effect);
     if (self.shader.len > 0) allocator.free(self.shader);
+    if (self.shader_dir) |s| allocator.free(s);
+    if (self.sprite_dir) |s| allocator.free(s);
     if (self.theme) |t2| allocator.free(t2);
     if (self.wallpaper) |w| allocator.free(w);
     if (self.output) |o| allocator.free(o);
@@ -481,7 +524,7 @@ test "parse config defaults when fields missing" {
     var cfg = try parse(std.testing.allocator, src, "/tmp/empty.toml");
     defer deinit(&cfg, std.testing.allocator);
 
-    try std.testing.expectEqualStrings("particles", cfg.effect);
+    try std.testing.expectEqualStrings("none", cfg.effect);
     try std.testing.expectApproxEqAbs(@as(f32, 0.3), cfg.transition_duration, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), cfg.fade_in, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), cfg.cursor_smoothing, 0.001);
@@ -574,5 +617,5 @@ test "expandHome leaves absolute paths alone" {
 test "parse empty config uses defaults" {
     var cfg = try parse(std.testing.allocator, "", "/tmp/test.toml");
     defer deinit(&cfg, std.testing.allocator);
-    try std.testing.expectEqualStrings("particles", cfg.effect);
+    try std.testing.expectEqualStrings("none", cfg.effect);
 }

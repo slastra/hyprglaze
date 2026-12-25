@@ -8,6 +8,8 @@ const std = @import("std");
 pub const CliArgs = struct {
     output: ?[]const u8 = null,
     shader_path: ?[]const u8 = null,
+    shader_dir: ?[]const u8 = null,
+    sprite_dir: ?[]const u8 = null,
     theme_name: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     effect_name: ?[]const u8 = null,
@@ -27,6 +29,8 @@ pub const usage_text =
     \\  --config PATH      TOML config path (default: ~/.config/hypr/hyprglaze.toml)
     \\  --effect NAME      Effect to render (see --list-effects)
     \\  --shader PATH      Fragment shader path (overrides effect default)
+    \\  --shader-dir DIR   Directory to resolve shader files from
+    \\  --sprite-dir DIR   Directory to resolve sprite files from
     \\  --theme NAME       Gogh color scheme name
     \\  --set-theme NAME   Persist a theme to the config file and exit (hot-reloads)
     \\  --list-themes      List available themes and exit
@@ -36,7 +40,7 @@ pub const usage_text =
     \\
 ;
 
-const StrField = enum { config, effect, shader, theme, set_theme, output };
+const StrField = enum { config, effect, shader, shader_dir, sprite_dir, theme, set_theme, output };
 const BoolField = enum { list_themes, list_effects, fps, help };
 
 fn strField(key: []const u8) ?StrField {
@@ -44,6 +48,8 @@ fn strField(key: []const u8) ?StrField {
         .{ "--config", .config },
         .{ "--effect", .effect },
         .{ "--shader", .shader },
+        .{ "--shader-dir", .shader_dir },
+        .{ "--sprite-dir", .sprite_dir },
         .{ "--theme", .theme },
         .{ "--set-theme", .set_theme },
         .{ "--output", .output },
@@ -93,6 +99,8 @@ pub fn parse(argv: []const [*:0]const u8) !CliArgs {
                 .config => out.config_path = v,
                 .effect => out.effect_name = v,
                 .shader => out.shader_path = v,
+                .shader_dir => out.shader_dir = v,
+                .sprite_dir => out.sprite_dir = v,
                 .theme => out.theme_name = v,
                 .set_theme => out.set_theme = v,
                 .output => out.output = v,

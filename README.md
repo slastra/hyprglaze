@@ -91,6 +91,8 @@ sudo zig build --release=safe --prefix /usr
 ```
 hyprglaze --effect fire --theme "Rosé Pine"
 hyprglaze --output DP-1           # render on a specific monitor
+hyprglaze --shader-dir /path/to/shaders
+hyprglaze --sprite-dir /path/to/sprites
 hyprglaze --list-effects          # list available effects
 hyprglaze --list-themes           # list available themes
 hyprglaze --set-theme "Nord"      # persist a theme to the config file (hot-reloads)
@@ -125,7 +127,7 @@ happens when a monitor goes away and comes back.
 hyprglaze reads `~/.config/hypr/hyprglaze.toml` and reloads it live. A minimal config:
 
 ```toml
-effect = "fluid"
+# effect = "fluid"   # omit for no effect (wallpaper/color only)
 theme = "Rosé Pine"
 
 [transition]
@@ -133,6 +135,25 @@ duration = 0.25
 
 [particles]           # each effect reads its own section
 count = 60
+```
+
+Per-workspace overrides (`[workspace.<id>]`) can switch `effect`, `shader`, `theme`, and `wallpaper` on workspace change. Omit `effect` for wallpaper-only / no effect:
+
+```toml
+theme = "Tokyo Night"
+effect = "particles"
+wallpaper = "~/Pictures/wallpapers"   # file or folder (random, session-stable pick)
+preload_wallpapers = true             # preload selected wallpapers into RAM (default: true, per-workspace overrideable)
+# shader_dir = "/path/to/shaders"     # optional override
+# sprite_dir = "/path/to/sprites"     # optional override
+
+[workspace.1]
+effect = "snow"
+wallpaper = "~/Pictures/ws1.jpg"
+# preload_wallpapers = true           # override global setting for this workspace
+
+[workspace.2]
+effect = "fire"
 ```
 
 Audio-reactive effects auto-detect the output monitor; set `sink` in an effect's

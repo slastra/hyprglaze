@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const c = @import("c");
+const shm = @import("core/shm.zig");
 const iohelp = @import("core/io_helper.zig");
 const wayland = @import("core/wayland.zig");
 const egl_mod = @import("core/egl.zig");
@@ -43,6 +44,8 @@ const CachedImage = struct {
     pixels: []u8,
     w: c_int,
     h: c_int,
+    shared: ?shm.SharedImage = null,
+    owned: bool = true,
 };
 
 pub const Renderer = struct {
@@ -84,7 +87,19 @@ pub const Renderer = struct {
     wallpaper_h: f32 = 0,
     wallpaper_path: ?[]u8 = null,
     wallpaper_context: ?[]u8 = null,
+    pending_wallpaper_path: ?[]u8 = null,
+    pending_wallpaper_context: ?[]u8 = null,
+    pending_wallpaper_actual: ?[]u8 = null,
     image_cache: std.StringHashMapUnmanaged(CachedImage) = .{},
+    /// Paths whose last background decode failed. Protected by the same lock
+    /// as the image cache; lets `tickWallpaper` drop a stuck pending decode
+    /// and retry when the workspace is shown again.
+    decode_failed: std.StringHashMapUnmanaged(void) = .{},
+    image_cache_mu: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Background decode/preload workers. Detached threads increment this
+    /// counter before spawning and decrement it on exit; `deinit` waits for
+    /// it to reach zero before freeing the cache/allocator.
+    active_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     /// Build the pipeline on a configured surface with an EGL window: the
     /// context, the effect at the real buffer size, and the shader. main has
@@ -149,18 +164,29 @@ pub const Renderer = struct {
     /// Effect, then program, then context: each GL object is released while
     /// the context that owns it is still current.
     pub fn deinit(self: *Renderer) void {
+        // Workers touch the image cache and allocator, so they must be done
+        // before any of that is torn down.
+        self.waitWorkers();
         self.release();
         self.allocator.free(self.shader_path);
         if (self.wallpaper_path) |p| self.allocator.free(p);
         self.wallpaper_path = null;
         if (self.wallpaper_context) |p| self.allocator.free(p);
         self.wallpaper_context = null;
+        self.clearPendingWallpaper();
         var it = self.image_cache.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
-            self.allocator.free(entry.value_ptr.pixels);
+            if (entry.value_ptr.shared) |*sh| {
+                sh.close();
+            } else if (entry.value_ptr.owned) {
+                self.allocator.free(entry.value_ptr.pixels);
+            }
         }
         self.image_cache.deinit(self.allocator);
+        var fit = self.decode_failed.iterator();
+        while (fit.next()) |entry| self.allocator.free(entry.key_ptr.*);
+        self.decode_failed.deinit(self.allocator);
     }
 
     /// The running effect. Only valid while the pipeline is built, which is
@@ -231,7 +257,8 @@ pub const Renderer = struct {
             log.err("effect '{s}' could not be rebuilt: {}", .{ self.effect_name, err });
             return err;
         };
-        errdefer fresh.deinit();
+        var fresh_installed = false;
+        errdefer if (!fresh_installed) fresh.deinit();
 
         self.release();
 
@@ -242,25 +269,35 @@ pub const Renderer = struct {
         if (self.pal) |*p| self.prog.setPalette(p);
 
         self.effect = fresh;
+        fresh_installed = true;
         self.effect.?.upload(&self.prog);
 
-        // reload wallpaper texture for the new GL context
-        if (self.wallpaper_path) |wp| {
+        // Reload the wallpaper texture for the new GL context. If a
+        // background decode for a newer wallpaper was in flight, keep that
+        // target instead of reverting to the previous image: decoded pixels
+        // are context-independent and will upload into the new context.
+        const target_path = self.pending_wallpaper_path orelse self.wallpaper_path;
+        const target_ctx = if (self.pending_wallpaper_path != null)
+            self.pending_wallpaper_context
+        else
+            self.wallpaper_context;
+        if (target_path) |wp| {
             const keep = self.allocator.dupe(u8, wp) catch {
-                self.wallpaper_path = null;
+                self.clearWallpaper();
                 return;
             };
             defer self.allocator.free(keep);
-            const keep_ctx = if (self.wallpaper_context) |cctx| self.allocator.dupe(u8, cctx) catch null else null;
+            const keep_ctx = if (target_ctx) |cctx| self.allocator.dupe(u8, cctx) catch null else null;
             defer if (keep_ctx) |cctx| self.allocator.free(cctx);
-            // force reload: clear tex/path state but keep keep
-            self.wallpaper_tex = 0;
             const old = self.wallpaper_path;
             const old_ctx = self.wallpaper_context;
             self.wallpaper_path = null;
             self.wallpaper_context = null;
+            self.wallpaper_tex = 0;
+            self.clearPendingWallpaper();
             self.loadWallpaper(keep, keep_ctx orelse "global") catch {
-                // restore path for future retry
+                // Restore the old path/context for a future retry.
+                self.clearPendingWallpaper();
                 self.wallpaper_path = old;
                 self.wallpaper_context = old_ctx;
                 return;
@@ -408,6 +445,102 @@ pub const Renderer = struct {
         return try std.fs.path.join(self.allocator, &.{ base, path });
     }
 
+    fn spawnWorker(self: *Renderer, comptime func: anytype, args: anytype) bool {
+        _ = self.active_workers.fetchAdd(1, .acq_rel);
+        const t = std.Thread.spawn(.{}, func, args) catch {
+            _ = self.active_workers.fetchSub(1, .release);
+            return false;
+        };
+        t.detach();
+        return true;
+    }
+
+    fn workerDone(self: *Renderer) void {
+        _ = self.active_workers.fetchSub(1, .release);
+    }
+
+    fn waitWorkers(self: *Renderer) void {
+        while (self.active_workers.load(.acquire) > 0) {
+            iohelp.sleepNs(1 * std.time.ns_per_ms);
+        }
+    }
+
+    fn lockCache(self: *Renderer) void {
+        while (self.image_cache_mu.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn unlockCache(self: *Renderer) void {
+        self.image_cache_mu.store(0, .release);
+    }
+
+    fn cacheGet(self: *Renderer, path: []const u8) ?CachedImage {
+        self.lockCache();
+        defer self.unlockCache();
+        return self.image_cache.get(path);
+    }
+
+    fn markDecodeFailed(self: *Renderer, path: []const u8) void {
+        self.lockCache();
+        defer self.unlockCache();
+        if (self.decode_failed.contains(path)) return;
+        const key = self.allocator.dupe(u8, path) catch return;
+        self.decode_failed.put(self.allocator, key, {}) catch self.allocator.free(key);
+    }
+
+    fn clearDecodeFailure(self: *Renderer, path: []const u8) void {
+        self.lockCache();
+        defer self.unlockCache();
+        if (self.decode_failed.fetchRemove(path)) |kv| self.allocator.free(kv.key);
+    }
+
+    fn hasDecodeFailure(self: *Renderer, path: []const u8) bool {
+        self.lockCache();
+        defer self.unlockCache();
+        return self.decode_failed.contains(path);
+    }
+
+    const DecodeRequest = struct {
+        r: *Renderer,
+        path: []u8,
+
+        fn run(q: *DecodeRequest) void {
+            defer q.r.workerDone();
+            if (q.r.getOrDecodeImage(q.path)) |_| {
+                q.r.clearDecodeFailure(q.path);
+            } else |_| {
+                q.r.markDecodeFailed(q.path);
+            }
+            q.r.allocator.free(q.path);
+            q.r.allocator.destroy(q);
+        }
+    };
+
+    /// Decode `path` on a tracked background thread. Returns false when the
+    /// thread could not be spawned (caller may decode synchronously).
+    pub fn decodeAsync(self: *Renderer, path: []const u8) bool {
+        const p = self.allocator.dupe(u8, path) catch return false;
+        const req = self.allocator.create(DecodeRequest) catch {
+            self.allocator.free(p);
+            return false;
+        };
+        req.* = .{ .r = self, .path = p };
+        if (!self.spawnWorker(DecodeRequest.run, .{req})) {
+            self.allocator.free(p);
+            self.allocator.destroy(req);
+            return false;
+        }
+        return true;
+    }
+
+    fn clearPendingWallpaper(self: *Renderer) void {
+        if (self.pending_wallpaper_path) |p| self.allocator.free(p);
+        self.pending_wallpaper_path = null;
+        if (self.pending_wallpaper_context) |p| self.allocator.free(p);
+        self.pending_wallpaper_context = null;
+        if (self.pending_wallpaper_actual) |p| self.allocator.free(p);
+        self.pending_wallpaper_actual = null;
+    }
+
     fn clearWallpaper(self: *Renderer) void {
         if (self.wallpaper_tex != 0) {
             c.glDeleteTextures(1, &self.wallpaper_tex);
@@ -423,10 +556,94 @@ pub const Renderer = struct {
             self.allocator.free(p);
             self.wallpaper_context = null;
         }
+        self.clearPendingWallpaper();
     }
 
-    fn getOrDecodeImage(self: *Renderer, path: []const u8) !CachedImage {
-        if (self.image_cache.get(path)) |img| return img;
+    fn imageHash(path: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update("hyprglaze-img-v1");
+        hasher.update(path);
+        // include mtime/size when available so stale shm is not reused
+        if (iohelp.statPath(path)) |st| {
+            hasher.update(std.mem.asBytes(&st.size));
+            hasher.update(std.mem.asBytes(&st.mtime_ns));
+        }
+        return hasher.final();
+    }
+
+    /// Insert `img` under `path` unless another thread already cached the
+    /// same path. Returns the winning entry; on error the cache lock is
+    /// always released and `cleanup` is closed/freed by the caller.
+    fn insertCachedImage(self: *Renderer, path: []const u8, img: CachedImage) !CachedImage {
+        self.lockCache();
+        if (self.image_cache.get(path)) |existing| {
+            self.unlockCache();
+            return existing;
+        }
+        const key = self.allocator.dupe(u8, path) catch |err| {
+            self.unlockCache();
+            return err;
+        };
+        self.image_cache.put(self.allocator, key, img) catch |err| {
+            self.unlockCache();
+            self.allocator.free(key);
+            return err;
+        };
+        self.unlockCache();
+        return img;
+    }
+
+    fn getCachedImageIfReady(self: *Renderer, path: []const u8) ?CachedImage {
+        if (self.cacheGet(path)) |img| return img;
+        const h = imageHash(path);
+        if (shm.openReady(h)) |hit| {
+            const sh = hit.img;
+            const img = CachedImage{ .pixels = sh.bytes(), .w = hit.w, .h = hit.h, .shared = sh, .owned = false };
+            const stored = self.insertCachedImage(path, img) catch {
+                var tmp = sh;
+                tmp.close();
+                return null;
+            };
+            if (stored.pixels.ptr != img.pixels.ptr) {
+                // Another thread won the race; close our duplicate SHM handle.
+                var tmp = sh;
+                tmp.close();
+            }
+            return stored;
+        }
+        return null;
+    }
+
+    pub fn preloadImage(self: *Renderer, path: []const u8) void {
+        _ = self.getOrDecodeImage(path) catch {};
+    }
+
+    pub fn getOrDecodeImage(self: *Renderer, path: []const u8) !CachedImage {
+        if (self.cacheGet(path)) |img| {
+            self.clearDecodeFailure(path);
+            return img;
+        }
+
+        const img_hash = imageHash(path);
+
+        // Try shared cache first (another process may have decoded it).
+        if (shm.openReady(img_hash)) |hit| {
+            const sh = hit.img;
+            const img = CachedImage{ .pixels = sh.bytes(), .w = hit.w, .h = hit.h, .shared = sh, .owned = false };
+            const stored = self.insertCachedImage(path, img) catch |err| {
+                var tmp = sh;
+                tmp.close();
+                return err;
+            };
+            if (stored.pixels.ptr != img.pixels.ptr) {
+                var tmp = sh;
+                tmp.close();
+            } else {
+                log.info("image cached (shm hit): {s} ({d}x{d})", .{ path, hit.w, hit.h });
+            }
+            self.clearDecodeFailure(path);
+            return stored;
+        }
 
         var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len >= path_z_buf.len) return error.PathTooLong;
@@ -437,59 +654,127 @@ pub const Renderer = struct {
         var w: c_int = 0;
         var h: c_int = 0;
         var n: c_int = 0;
-        c.stbi_set_flip_vertically_on_load(0);
+        c.stbi_set_flip_vertically_on_load_thread(0);
         const pixels = c.stbi_load(path_z, &w, &h, &n, 4);
         if (pixels == null) {
             log.warn("failed to decode image '{s}'", .{path});
             return error.WallpaperLoadFailed;
         }
         defer c.stbi_image_free(pixels);
-
         if (w <= 0 or h <= 0) return error.WallpaperLoadFailed;
         const size: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
-        const copy = try self.allocator.alloc(u8, size);
-        errdefer self.allocator.free(copy);
-        @memcpy(copy, @as([*]const u8, @ptrCast(pixels))[0..size]);
 
-        const key = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(key);
-        const img = CachedImage{ .pixels = copy, .w = w, .h = h };
-        try self.image_cache.put(self.allocator, key, img);
+        // Publish/read via SHM so other monitor instances can reuse pixels.
+        if (shm.createAndWrite(img_hash, @as([*]const u8, @ptrCast(pixels))[0..size], w, h)) |shared| {
+            const sh = shared;
+            const img = CachedImage{ .pixels = sh.bytes(), .w = w, .h = h, .shared = sh, .owned = false };
+            const stored = self.insertCachedImage(path, img) catch |err| {
+                var tmp = sh;
+                tmp.close();
+                return err;
+            };
+            if (stored.pixels.ptr != img.pixels.ptr) {
+                var tmp = sh;
+                tmp.close();
+                self.clearDecodeFailure(path);
+                return stored;
+            }
+            log.info("image cached (shm): {s} ({d}x{d})", .{ path, w, h });
+            self.clearDecodeFailure(path);
+            return stored;
+        }
+
+        // Fallback: local RAM copy
+        const copy = try self.allocator.alloc(u8, size);
+        @memcpy(copy, @as([*]const u8, @ptrCast(pixels))[0..size]);
+        const img = CachedImage{ .pixels = copy, .w = w, .h = h, .shared = null, .owned = true };
+        const stored = self.insertCachedImage(path, img) catch |err| {
+            self.allocator.free(copy);
+            return err;
+        };
+        if (stored.pixels.ptr != copy.ptr) {
+            // Another thread won; free our duplicate local copy.
+            self.allocator.free(copy);
+            self.clearDecodeFailure(path);
+            return stored;
+        }
         log.info("image cached: {s} ({d}x{d})", .{ path, w, h });
-        return img;
+        self.clearDecodeFailure(path);
+        return stored;
     }
 
-    pub fn preloadWallpapersFromConfig(self: *Renderer) void {
-        // Preload only wallpapers selected for configured workspaces/global.
-        self.preloadWallpaperPath(self.cfg.wallpaper, "global");
+    const PreloadItem = struct {
+        path: []u8,
+    };
 
-        // Preload common workspaces (covers folder-per-workspace selection).
-        var i: i64 = 1;
-        while (i <= 12) : (i += 1) {
-            var buf: [16]u8 = undefined;
-            const key = std.fmt.bufPrint(&buf, "{d}", .{i}) catch continue;
-            const eff = config_mod.effectiveForWorkspace(self.cfg, i);
-            self.preloadWallpaperPath(eff.wallpaper, key);
+    fn preloadBatchThread(self: *Renderer, items: []PreloadItem) void {
+        defer self.workerDone();
+        defer {
+            for (items) |it| self.allocator.free(it.path);
+            self.allocator.free(items);
+        }
+        for (items) |it| {
+            if (self.getOrDecodeImage(it.path)) |_| {
+                self.clearDecodeFailure(it.path);
+            } else |_| {
+                self.markDecodeFailed(it.path);
+            }
         }
     }
 
-    fn preloadWallpaperPath(self: *Renderer, maybe_path: ?[]const u8, context_key: []const u8) void {
-        const path = maybe_path orelse return;
-        if (path.len == 0) return;
-        const resolved = self.resolvePath(path) catch return;
-        defer self.allocator.free(resolved);
+    fn preloadWorkspaceWallpaper(self: *Renderer, ws_id: i64, list: *std.ArrayList(PreloadItem)) void {
+        const eff = config_mod.effectiveForWorkspace(self.cfg, ws_id);
+        if (!eff.preload_wallpapers) return;
+        const wp = eff.wallpaper orelse return;
+        var ws_buf: [16]u8 = undefined;
+        const ws_key = std.fmt.bufPrint(&ws_buf, "{d}", .{ws_id}) catch return;
+        const actual = self.resolveWallpaperActualPath(wp, ws_key) catch return;
+        for (list.items) |it| {
+            if (std.mem.eql(u8, it.path, actual)) {
+                self.allocator.free(actual);
+                return;
+            }
+        }
+        list.append(self.allocator, .{ .path = actual }) catch {
+            self.allocator.free(actual);
+        };
+    }
 
-        // Directory: preload only the selected image for this context.
-        if (std.Io.Dir.cwd().openDir(iohelp.io(), resolved, .{ .iterate = true })) |d| {
-            var dir = d;
-            dir.close(iohelp.io());
-            const picked = self.pickWallpaperFromDir(resolved, path, context_key) catch return;
-            defer self.allocator.free(picked);
-            _ = self.getOrDecodeImage(picked) catch {};
+    /// Preload the wallpaper each workspace will show. Paths are resolved on
+    /// the main thread with the same resolver/context key as the visible
+    /// renderer so the cache actually warms the image that will be shown;
+    /// the worker only decodes concrete paths (no config access).
+    pub fn preloadWallpapersFromConfigAsync(self: *Renderer) void {
+        var list: std.ArrayList(PreloadItem) = .empty;
+        defer {
+            for (list.items) |it| self.allocator.free(it.path);
+            list.deinit(self.allocator);
+        }
+
+        // Preload the default workspaces and any explicitly configured ids
+        // (including ids > 12), so a single `[workspace.N]` override does not
+        // suppress preloading for every other workspace.
+        var ws_id: i64 = 1;
+        while (ws_id <= 12) : (ws_id += 1) self.preloadWorkspaceWallpaper(ws_id, &list);
+        const cfg_ws_ids = config_mod.workspaceIds(self.cfg, self.allocator) catch null;
+        defer if (cfg_ws_ids) |ids| self.allocator.free(ids);
+        if (cfg_ws_ids) |ids| {
+            for (ids) |id| {
+                if (id < 1 or id > 12) self.preloadWorkspaceWallpaper(id, &list);
+            }
+        }
+
+        if (list.items.len == 0) return;
+        const items = list.toOwnedSlice(self.allocator) catch return;
+        if (!self.spawnWorker(preloadBatchThread, .{ self, items })) {
+            for (items) |it| self.allocator.free(it.path);
+            self.allocator.free(items);
             return;
-        } else |_| {}
+        }
+    }
 
-        _ = self.getOrDecodeImage(resolved) catch {};
+    pub fn preloadWallpapersFromConfig(self: *Renderer) void {
+        self.preloadWallpapersFromConfigAsync();
     }
 
     fn isImageFile(name: []const u8) bool {
@@ -540,39 +825,19 @@ pub const Renderer = struct {
         return try std.fs.path.join(self.allocator, &.{ dir_path, names.items[idx] });
     }
 
-    fn loadWallpaper(self: *Renderer, path: []const u8, context_key: []const u8) !void {
-        // no-op if same path+context already loaded
-        if (self.wallpaper_path) |p| {
-            if (std.mem.eql(u8, p, path) and self.wallpaper_tex != 0) {
-                if (self.wallpaper_context) |ck| {
-                    if (std.mem.eql(u8, ck, context_key)) return;
-                }
-            }
-        }
-
-        const resolved = self.resolvePath(path) catch |err| {
-            log.warn("wallpaper path resolve failed for '{s}': {}", .{ path, err });
-            return err;
-        };
+    fn resolveWallpaperActualPath(self: *Renderer, path: []const u8, context_key: []const u8) ![]u8 {
+        const resolved = try self.resolvePath(path);
         defer self.allocator.free(resolved);
 
-        // If directory, pick an image from it (session-stable random).
-        const actual_path = blk: {
-            if (std.Io.Dir.cwd().openDir(iohelp.io(), resolved, .{ .iterate = true })) |d| {
-                var dd = d;
-                dd.close(iohelp.io());
-                const picked = self.pickWallpaperFromDir(resolved, path, context_key) catch |err| {
-                    log.warn("wallpaper dir pick failed for '{s}': {}", .{ resolved, err });
-                    return err;
-                };
-                break :blk picked;
-            } else |_| {}
-            break :blk try self.allocator.dupe(u8, resolved);
-        };
-        defer self.allocator.free(actual_path);
+        if (std.Io.Dir.cwd().openDir(iohelp.io(), resolved, .{ .iterate = true })) |d| {
+            var dd = d;
+            dd.close(iohelp.io());
+            return try self.pickWallpaperFromDir(resolved, path, context_key);
+        } else |_| {}
+        return try self.allocator.dupe(u8, resolved);
+    }
 
-        const img = try self.getOrDecodeImage(actual_path);
-
+    fn uploadWallpaperImage(self: *Renderer, path: []const u8, context_key: []const u8, img: CachedImage) !void {
         // Allocate the new path/context before touching live state so an OOM
         // leaves the current wallpaper intact.
         const new_path = try self.allocator.dupe(u8, path);
@@ -591,6 +856,8 @@ pub const Renderer = struct {
         c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA, img.w, img.h, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, img.pixels.ptr);
         c.glBindTexture(c.GL_TEXTURE_2D, 0);
 
+        // Commit: replace the old texture and path/context. Pending state is
+        // owned by the caller and cleared after a successful upload.
         if (self.wallpaper_tex != 0) c.glDeleteTextures(1, &self.wallpaper_tex);
         self.wallpaper_tex = tex;
         self.wallpaper_w = @floatFromInt(img.w);
@@ -599,7 +866,70 @@ pub const Renderer = struct {
         self.wallpaper_path = new_path;
         if (self.wallpaper_context) |old| self.allocator.free(old);
         self.wallpaper_context = new_ctx;
-        log.info("wallpaper loaded: {s} ({d}x{d})", .{ actual_path, img.w, img.h });
+    }
+
+    fn loadWallpaper(self: *Renderer, path: []const u8, context_key: []const u8) !void {
+        if (path.len == 0) {
+            self.clearWallpaper();
+            return;
+        }
+        // no-op if same path+context already loaded
+        if (self.wallpaper_path) |p| {
+            if (std.mem.eql(u8, p, path) and self.wallpaper_tex != 0) {
+                if (self.wallpaper_context) |ck| {
+                    if (std.mem.eql(u8, ck, context_key)) {
+                        self.clearPendingWallpaper();
+                        return;
+                    }
+                }
+            }
+        }
+
+        const actual_path = try self.resolveWallpaperActualPath(path, context_key);
+        defer self.allocator.free(actual_path);
+
+        // A previous background decode failed: retry this path now instead
+        // of leaving the pending state stuck forever.
+        if (self.hasDecodeFailure(actual_path)) {
+            self.clearDecodeFailure(actual_path);
+            self.clearPendingWallpaper();
+        } else if (self.pending_wallpaper_actual) |ap| {
+            // Same image already decoding in the background: don't restart it.
+            if (std.mem.eql(u8, ap, actual_path)) return;
+        }
+
+        // Fast path: already decoded/shared-ready
+        if (self.getCachedImageIfReady(actual_path)) |img| {
+            try self.uploadWallpaperImage(path, context_key, img);
+            self.clearPendingWallpaper();
+            log.info("wallpaper loaded: {s} ({d}x{d})", .{ actual_path, img.w, img.h });
+            return;
+        }
+
+        // Not ready: remember pending and decode in background.
+        self.clearPendingWallpaper();
+        const p = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(p);
+        const ck = try self.allocator.dupe(u8, context_key);
+        errdefer self.allocator.free(ck);
+        const actual = try self.allocator.dupe(u8, actual_path);
+        errdefer self.allocator.free(actual);
+        self.pending_wallpaper_path = p;
+        self.pending_wallpaper_context = ck;
+        self.pending_wallpaper_actual = actual;
+
+        if (self.decodeAsync(actual_path)) return;
+        // Thread spawn failed: decode synchronously rather than leaving the
+        // workspace without a wallpaper.
+        const img = self.getOrDecodeImage(actual_path) catch |err| {
+            self.clearPendingWallpaper();
+            return err;
+        };
+        self.uploadWallpaperImage(path, context_key, img) catch |err| {
+            self.clearPendingWallpaper();
+            return err;
+        };
+        self.clearPendingWallpaper();
     }
 
     pub fn setWallpaper(self: *Renderer, path: ?[]const u8, context_key: []const u8) void {
@@ -614,6 +944,24 @@ pub const Renderer = struct {
         } else {
             self.clearWallpaper();
         }
+    }
+
+    pub fn tickWallpaper(self: *Renderer) void {
+        const p = self.pending_wallpaper_path orelse return;
+        const ck = self.pending_wallpaper_context orelse return;
+        const actual = self.pending_wallpaper_actual orelse return;
+        // The background decoder inserts into the in-memory cache when done;
+        // polling that avoids an SHM open/stat syscall per frame.
+        const img = self.cacheGet(actual) orelse {
+            if (self.hasDecodeFailure(actual)) {
+                log.warn("wallpaper decode failed: {s}", .{actual});
+                self.clearPendingWallpaper();
+            }
+            return;
+        };
+        self.uploadWallpaperImage(p, ck, img) catch return;
+        log.info("wallpaper ready: {s}", .{actual});
+        self.clearPendingWallpaper();
     }
 
     /// Apply the renderer half of a config reload: theme, effect (always

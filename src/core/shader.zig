@@ -69,6 +69,12 @@ pub const ShaderProgram = struct {
             "uniform vec2 iWallpaperSize;\n" ++
             "uniform int iHasWallpaper;\n";
         const frag_full = blk: {
+            if (std.mem.indexOf(u8, frag_source, "uniform sampler2D iWallpaper;") != null) {
+                const out = try std.heap.page_allocator.alloc(u8, frag_source.len + 1);
+                @memcpy(out[0..frag_source.len], frag_source);
+                out[out.len - 1] = 0;
+                break :blk out;
+            }
             const insert_pos: usize = pos: {
                 if (std.mem.indexOf(u8, frag_source, "#version")) |ver_pos| {
                     const ver_nl = std.mem.indexOfPos(u8, frag_source, ver_pos, "\n") orelse break :pos 0;

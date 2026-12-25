@@ -69,6 +69,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Load config
     var cfg = try loadConfig(allocator, &cli);
     defer config_mod.deinit(&cfg, allocator);
+    iohelp.setAssetDirs(cfg.shader_dir, cfg.sprite_dir);
 
     // Resolve shader: explicit config > effect default. Checked here, before
     // Wayland, so a bad effect name or shader path fails fast. The effect
@@ -171,7 +172,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var r = try renderer_mod.Renderer.init(allocator, &cfg, &wl, pal, shader_path_expanded, frag_source);
     defer r.deinit();
-    r.preloadWallpapersFromConfig();
 
     log.info("entering render loop", .{});
 
@@ -284,6 +284,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
         log.warn("workspace config apply failed: {}", .{err});
     };
+    r.preloadWallpapersFromConfigAsync();
 
     const initial_cursor = events.cursorPos();
     const seed_cursor = geometry.toGlPoint(
@@ -454,6 +455,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 reloadConfig(allocator, &cfg, &trans, mon.outputName()) catch |err| {
                     log.warn("reload failed: {}", .{err});
                 };
+                iohelp.setAssetDirs(cfg.shader_dir, cfg.sprite_dir);
                 configureSlide(&slide, detected.workspace, &cfg);
                 configureWindowAnim(&win_anims, detected.window, &cfg);
                 applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
@@ -671,6 +673,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 .window_round_power = deco.power,
             });
             r.fx().upload(&r.prog);
+            r.tickWallpaper();
 
             const frame_scene = sceneOf(&trans, &cached_windows, cached_window_count);
             r.draw(frame_scene, time, r.fadeAt(time_f64));
@@ -881,6 +884,16 @@ fn applyCliOverrides(allocator: std.mem.Allocator, loaded: config_mod.Config, cl
         const v = try allocator.dupe(u8, sp);
         allocator.free(cfg.shader);
         cfg.shader = v;
+    }
+    if (cli.shader_dir) |sd| {
+        const v = try config_mod.expandHome(allocator, sd);
+        if (cfg.shader_dir) |old| allocator.free(old);
+        cfg.shader_dir = v;
+    }
+    if (cli.sprite_dir) |sd| {
+        const v = try config_mod.expandHome(allocator, sd);
+        if (cfg.sprite_dir) |old| allocator.free(old);
+        cfg.sprite_dir = v;
     }
     if (cli.theme_name) |tn| {
         const v = try allocator.dupe(u8, tn);
