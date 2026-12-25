@@ -111,7 +111,7 @@ void main() {
     vec2 uv = fc / iResolution.xy;
     float t = iFireTime;
 
-    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.012, 0.008));
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.012, 0.008)));
     vec3 col = bg;
 
     vec4 gas = texture(iFire, fc / iFireSpan);

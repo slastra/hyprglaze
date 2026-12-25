@@ -154,7 +154,7 @@ vec3 slot(float s, vec3 otherwise) {
 
 void main() {
     vec2 p = gl_FragCoord.xy;
-    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180));
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180)));
     fragColor = vec4(bg, 1.0);
     if (p.x < iDitherBox.x || p.y < iDitherBox.y || p.x > iDitherBox.z || p.y > iDitherBox.w) return;
     if (p.x > iDitherHole.x && p.y > iDitherHole.y && p.x < iDitherHole.z && p.y < iDitherHole.w) return;

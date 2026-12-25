@@ -203,7 +203,7 @@ void main() {
         v = v + c - 2.0 * v * c;
     }
 
-    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06));
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06)));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     vec3 ink = slot(iMemphisLook.x, fg);
     vec3 paper = mix(slot(iMemphisLook.y, bg), ink, iMemphisLook.z);

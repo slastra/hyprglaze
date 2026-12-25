@@ -8,15 +8,7 @@ uniform int iPaletteSize;
 out vec4 fragColor;
 
 void main() {
-    vec2 uv = gl_FragCoord.xy / iResolution.xy;
-    vec3 col;
-    if (iHasWallpaper == 1) {
-        vec2 wuv = vec2(uv.x, 1.0 - uv.y);
-        col = texture(iWallpaper, wuv).rgb;
-    } else if (iPaletteSize > 0) {
-        col = iPaletteBg;
-    } else {
-        col = vec3(0.0);
-    }
+    vec3 fallback = (iPaletteSize > 0) ? iPaletteBg : vec3(0.0);
+    vec3 col = wallpaperBg(gl_FragCoord.xy, iResolution, fallback);
     fragColor = vec4(col, 1.0);
 }

@@ -46,6 +46,7 @@ pub const ShaderProgram = struct {
     i_wallpaper: c.GLint,
     i_wallpaper_size: c.GLint,
     i_has_wallpaper: c.GLint,
+    i_wallpaper_fit: c.GLint,
 
     pub fn init(frag_source: [:0]const u8) !ShaderProgram {
         // Compile vertex shader
@@ -64,10 +65,7 @@ pub const ShaderProgram = struct {
         defer c.glDeleteShader(frag);
 
         // Inject wallpaper uniforms after precision line (or after #version).
-        const wallpaper_prelude =
-            "uniform sampler2D iWallpaper;\n" ++
-            "uniform vec2 iWallpaperSize;\n" ++
-            "uniform int iHasWallpaper;\n";
+        const wallpaper_prelude = @embedFile("wallpaper_prelude.glsl");
         const frag_full = blk: {
             if (std.mem.indexOf(u8, frag_source, "uniform sampler2D iWallpaper;") != null) {
                 const out = try std.heap.page_allocator.alloc(u8, frag_source.len + 1);
@@ -163,6 +161,7 @@ pub const ShaderProgram = struct {
             .i_wallpaper = c.glGetUniformLocation(program, "iWallpaper"),
             .i_wallpaper_size = c.glGetUniformLocation(program, "iWallpaperSize"),
             .i_has_wallpaper = c.glGetUniformLocation(program, "iHasWallpaper"),
+            .i_wallpaper_fit = c.glGetUniformLocation(program, "iWallpaperFit"),
         };
     }
 
@@ -216,6 +215,7 @@ pub const ShaderProgram = struct {
         wallpaper_tex: c.GLuint = 0,
         wallpaper_w: f32 = 0,
         wallpaper_h: f32 = 0,
+        wallpaper_fit: c_int = 0,
     };
 
     pub fn draw(self: *const ShaderProgram, u: FrameUniforms) void {
@@ -265,6 +265,8 @@ pub const ShaderProgram = struct {
             c.glUniform2f(self.i_wallpaper_size, u.wallpaper_w, u.wallpaper_h);
         if (self.i_has_wallpaper >= 0)
             c.glUniform1i(self.i_has_wallpaper, if (u.has_wallpaper) @as(c_int, 1) else @as(c_int, 0));
+        if (self.i_wallpaper_fit >= 0)
+            c.glUniform1i(self.i_wallpaper_fit, u.wallpaper_fit);
 
         // Constant-alpha blend rather than SRC_ALPHA: the fragment alpha is
         // whatever the shader wrote (buddy passes a sprite's through), and

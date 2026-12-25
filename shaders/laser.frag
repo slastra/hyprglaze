@@ -137,7 +137,7 @@ float resonance(bool high, float s) {
 
 void main() {
     vec2 fc = gl_FragCoord.xy;
-    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.02, 0.03));
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02, 0.02, 0.03)));
     vec3 beam1 = (iPaletteSize > iLaserColor) ? iPalette[iLaserColor] : vec3(1.0, 0.15, 0.2);
     vec3 beam2 = (iPaletteSize > iLaserColor2) ? iPalette[iLaserColor2] : vec3(0.2, 0.5, 1.0);
 

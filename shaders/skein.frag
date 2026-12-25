@@ -65,7 +65,7 @@ void main() {
     vec2 p = gl_FragCoord.xy;
     float cover = max(ribbon(0, iSkeinLook.x, p), ribbon(1, iSkeinLook.y, p));
 
-    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180));
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.118, 0.118, 0.180)));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     // One color at the left running into another at the right.
     float along = smoothstep(0.08, 0.92, p.x / iResolution.x);

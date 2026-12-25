@@ -20,6 +20,111 @@ const renderer_mod = @import("renderer.zig");
 pub const std_options: std.Options = .{ .log_level = .info };
 const log = std.log.scoped(.hyprglaze);
 
+const WsRotationState = struct {
+    ws_id: i64,
+    /// Wallpaper rotation step passed to the resolver, and the step that is
+    /// currently displayed. `wp_pending` means the next step was chosen
+    /// while the workspace was visible and waits until it hides.
+    wp_index: usize = 0,
+    wp_shown_index: usize = 0,
+    wp_next_at: f64 = 0,
+    wp_pending: bool = false,
+    fx_step: usize = 0,
+    fx_index: usize = 0,
+    fx_next_at: f64 = 0,
+};
+
+fn findOrCreateWsRotation(states: *std.ArrayList(WsRotationState), allocator: std.mem.Allocator, ws_id: i64) !*WsRotationState {
+    for (states.items) |*st| if (st.ws_id == ws_id) return st;
+    try states.append(allocator, .{ .ws_id = ws_id });
+    return &states.items[states.items.len - 1];
+}
+
+fn gcdUsize(a_in: usize, b_in: usize) usize {
+    var a = a_in;
+    var b = b_in;
+    while (b != 0) {
+        const t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn fxSeed(ws_id: i64) u64 {
+    var h = std.hash.Wyhash.init(0x51F2_9A6D_7C31_B0E4);
+    h.update(std.mem.asBytes(&ws_id));
+    return h.final();
+}
+
+/// Deterministic full-cycle permutation (affine map with a stride coprime to
+/// n), reshuffled at each cycle boundary. `step` is the rotation position.
+fn affineIndex(step: usize, n: usize, seed: u64) usize {
+    if (n <= 1) return 0;
+    const cycle = step / n;
+    const pos = step % n;
+    var h = std.hash.Wyhash.init(seed ^ @as(u64, @intCast(cycle)));
+    const mixed = h.final();
+    const start: usize = @intCast(mixed % @as(u64, @intCast(n)));
+    var stride: usize = @intCast((mixed >> 32) % @as(u64, @intCast(n)));
+    if (stride == 0) stride = 1;
+    var tries: usize = 0;
+    while (gcdUsize(stride, n) != 1 and tries < n) : (tries += 1) {
+        stride = (stride % n) + 1;
+    }
+    return (start + (pos *% stride)) % n;
+}
+
+/// Deterministic shuffled full-cycle index (Fisher-Yates per cycle) for
+/// effect lists; falls back to the affine permutation for very long lists.
+fn shuffledEffectIndex(step: usize, n: usize, seed: u64) usize {
+    if (n <= 1) return 0;
+    if (n > 64) return affineIndex(step, n, seed);
+    const cycle = step / n;
+    const pos = step % n;
+    var order: [64]usize = undefined;
+    for (order[0..n], 0..) |*v, i| v.* = i;
+    const cycle_seed = seed ^ (@as(u64, @intCast(cycle)) *% 0x9E37_79B9_7F4A_7C15);
+    var prng = std.Random.DefaultPrng.init(cycle_seed);
+    var i: usize = n - 1;
+    while (i > 0) : (i -= 1) {
+        const j = prng.random().uintLessThan(usize, i + 1);
+        std.mem.swap(usize, &order[i], &order[j]);
+    }
+    return order[pos];
+}
+
+/// Choose the effect-list entry for a rotation step. `random_shuffle` is a
+/// deterministic shuffled permutation; `newest`/`oldest` have no meaning for
+/// an explicit effect list, so they follow list order like `ascending`.
+fn effectIndexForStep(
+    len: usize,
+    step: usize,
+    order: config_mod.RotationOrder,
+    current_index: usize,
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+) usize {
+    if (len <= 1) return 0;
+    return switch (order) {
+        .ascending, .newest, .oldest => step % len,
+        .descending => len - 1 - (step % len),
+        .random_shuffle => shuffledEffectIndex(step, len, fxSeed(ws_id)),
+        .random, .default => blk: {
+            if (step == 0) break :blk 0;
+            var idx = prng.random().uintLessThan(usize, len);
+            if (idx == current_index) idx = (idx + 1) % len;
+            break :blk idx;
+        },
+    };
+}
+
+fn nextInterval(iv: config_mod.Interval, prng: *std.Random.DefaultPrng) f64 {
+    if (!iv.enabled()) return 0;
+    const v = if (iv.max_s <= iv.min_s) iv.max_s else iv.min_s + prng.random().float(f32) * (iv.max_s - iv.min_s);
+    return @floatCast(@max(0.1, v));
+}
+
 var should_exit = std.atomic.Value(bool).init(false);
 
 fn onSignal(_: std.posix.SIG) callconv(.c) void {
@@ -170,7 +275,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return err;
     };
 
-    var r = try renderer_mod.Renderer.init(allocator, &cfg, &wl, pal, shader_path_expanded, frag_source);
+    var r = try renderer_mod.Renderer.init(allocator, &cfg, &wl, pal, shader_path_expanded, frag_source, mon.outputName());
     defer r.deinit();
 
     log.info("entering render loop", .{});
@@ -281,8 +386,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // startup animates rather than reading as a newly seen window.
     strip.noteWindowGoals(&win_anims, &cached_snapshot, 0);
     slide.seed(cached_snapshot.workspace_id);
-    applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
-        log.warn("workspace config apply failed: {}", .{err});
+    var rot_states: std.ArrayList(WsRotationState) = .empty;
+    defer rot_states.deinit(allocator);
+    var rot_prng = std.Random.DefaultPrng.init(@intCast(@as(u64, @bitCast(@as(i64, @intFromFloat(timerSeconds(&timer) * 1_000_000.0)))) ^ 0x9e3779b97f4a7c15));
+
+    initRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, cached_snapshot.workspace_id, timerSeconds(&timer), true) catch |err| {
+        log.warn("workspace rotation init failed: {} — applying workspace config directly", .{err});
+        applyWorkspaceConfig(allocator, &cfg, &r, mon.outputName(), cached_snapshot.workspace_id) catch |err2| {
+            log.warn("workspace config apply failed: {}", .{err2});
+        };
     };
     r.preloadWallpapersFromConfigAsync();
 
@@ -452,15 +564,51 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (config_watcher) |*cw| {
             if (cw.poll()) {
                 log.info("config changed, reloading", .{});
-                reloadConfig(allocator, &cfg, &trans, mon.outputName()) catch |err| {
-                    log.warn("reload failed: {}", .{err});
-                };
-                iohelp.setAssetDirs(cfg.shader_dir, cfg.sprite_dir);
-                configureSlide(&slide, detected.workspace, &cfg);
-                configureWindowAnim(&win_anims, detected.window, &cfg);
-                applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
-                    log.warn("workspace config apply failed: {}", .{err});
-                };
+                reload_once: {
+                    // Load + CLI overrides into a staged config. Nothing in
+                    // `cfg`, transitions or rotation state is touched until
+                    // the renderer has accepted the new effective workspace
+                    // config, so a failed reload keeps the old one running.
+                    var staged = loadConfig(allocator, &cli) catch |err| {
+                        log.warn("reload failed: {} — keeping previous config", .{err});
+                        break :reload_once;
+                    };
+                    var staged_committed = false;
+                    defer if (!staged_committed) config_mod.deinit(&staged, allocator);
+
+                    iohelp.setAssetDirs(staged.shader_dir, staged.sprite_dir);
+                    const reload_result: anyerror!void = blk: {
+                        var rc0 = config_mod.workspaceRotationForMonitor(&staged, allocator, mon.outputName(), cached_snapshot.workspace_id) catch |err| break :blk err;
+                        defer config_mod.freeRotationConfig(allocator, &rc0);
+                        const init_fx = effectIndexForStep(rc0.effects.len, 0, rc0.effect_order, 0, &rot_prng, cached_snapshot.workspace_id);
+                        break :blk applyRotationSelection(allocator, &staged, &r, mon.outputName(), cached_snapshot.workspace_id, 0, init_fx, true);
+                    };
+                    reload_result catch |err| {
+                        log.warn("reload failed: {} — keeping previous config", .{err});
+                        iohelp.setAssetDirs(cfg.shader_dir, cfg.sprite_dir);
+                        break :reload_once;
+                    };
+
+                    // Commit.
+                    if (staged.output) |want| {
+                        if (!std.mem.eql(u8, want, mon.outputName()))
+                            log.warn("output changed to '{s}' — restart hyprglaze to apply", .{want});
+                    }
+                    trans.transition_duration = staged.transition_duration;
+                    trans.cursor_smoothing = staged.cursor_smoothing;
+                    trans.geometry_smoothing = staged.geometry_smoothing;
+                    config_mod.deinit(&cfg, allocator);
+                    cfg = staged;
+                    staged_committed = true;
+
+                    configureSlide(&slide, detected.workspace, &cfg);
+                    configureWindowAnim(&win_anims, detected.window, &cfg);
+                    rot_states.clearRetainingCapacity();
+                    initRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, cached_snapshot.workspace_id, timerSeconds(&timer), false) catch |err| {
+                        log.warn("rotation re-init after reload failed: {}", .{err});
+                    };
+                    r.preloadWallpapersFromConfigAsync();
+                }
             }
         }
 
@@ -547,6 +695,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // ago, captured here from the previous snapshot; the
                     // strip's own -1/+1 buckets are the nearest ids, which
                     // is only the same thing for a one-step switch.
+                    const old_ws_id = prev_snapshot.workspace_id;
                     const ws_change = slide.noteWorkspace(cached_snapshot.workspace_id, time_f64);
                     if (ws_change != .none) workspace_switches +%= 1;
                     switch (ws_change) {
@@ -568,8 +717,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
                         .none => {},
                     }
                     if (ws_change != .none) {
-                        applyWorkspaceConfig(allocator, &cfg, &r, cached_snapshot.workspace_id) catch |err| {
-                            log.warn("workspace config apply failed: {}", .{err});
+                        // apply deferred wallpaper for old workspace now that it is hidden
+                        tickRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, old_ws_id, time_f64, false) catch {};
+                        ensureRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, cached_snapshot.workspace_id, time_f64) catch {
+                            applyWorkspaceConfig(allocator, &cfg, &r, mon.outputName(), cached_snapshot.workspace_id) catch |err| {
+                                log.warn("workspace config apply failed: {}", .{err});
+                            };
                         };
                     }
                 }
@@ -674,6 +827,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             });
             r.fx().upload(&r.prog);
             r.tickWallpaper();
+            tickRotationForWorkspace(allocator, &cfg, &r, mon.outputName(), &rot_states, &rot_prng, cached_snapshot.workspace_id, timerSeconds(&timer), true) catch {};
 
             const frame_scene = sceneOf(&trans, &cached_windows, cached_window_count);
             r.draw(frame_scene, time, r.fadeAt(time_f64));
@@ -872,118 +1026,483 @@ fn loadConfig(allocator: std.mem.Allocator, cli: *const cli_mod.CliArgs) !config
 
 /// Each override is duplicated before the old value is freed, so a failed
 /// allocation leaves `cfg` whole for the errdefer to release.
+fn parseBoolArg(v: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes") or std.ascii.eqlIgnoreCase(v, "on")) return true;
+    if (std.ascii.eqlIgnoreCase(v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "no") or std.ascii.eqlIgnoreCase(v, "off")) return false;
+    return null;
+}
+
+fn parseIntervalArg(v: []const u8) config_mod.Interval {
+    // "300" or "120:600" or "120-600" or "120,600"
+    var sep: ?usize = null;
+    for (v, 0..) |ch, i| {
+        if ((ch == ':' or ch == '-' or ch == ',') and i > 0) { sep = i; break; }
+    }
+    if (sep) |i| {
+        const a = std.fmt.parseFloat(f32, v[0..i]) catch 0;
+        const b = std.fmt.parseFloat(f32, v[i+1..]) catch 0;
+        return .{ .min_s = @max(0, @min(a,b)), .max_s = @max(0, @max(a,b)) };
+    }
+    const n = std.fmt.parseFloat(f32, v) catch 0;
+    return .{ .min_s = @max(0, n), .max_s = @max(0, n) };
+}
+
+fn parseCsvList(allocator: std.mem.Allocator, v: []const u8) ![][]u8 {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer { for (list.items) |x| allocator.free(x); list.deinit(allocator); }
+    var it = std.mem.splitScalar(u8, v, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        if (trimmed.len == 0) continue;
+        const item = try allocator.dupe(u8, trimmed);
+        list.append(allocator, item) catch |err| {
+            allocator.free(item);
+            return err;
+        };
+    }
+    if (list.items.len == 0) return &.{};
+    return try list.toOwnedSlice(allocator);
+}
+
+fn freeOwnedList(allocator: std.mem.Allocator, list: [][]u8) void {
+    for (list) |x| allocator.free(x);
+    if (list.len > 0) allocator.free(list);
+}
+
+fn dupStringList(allocator: std.mem.Allocator, src: []const []const u8) ![][]u8 {
+    const out = try allocator.alloc([]u8, src.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |x| allocator.free(x);
+        if (out.len > 0) allocator.free(out);
+    }
+    for (src, 0..) |s, i| {
+        out[i] = try allocator.dupe(u8, s);
+        n = i + 1;
+    }
+    return out;
+}
+
+/// Replace a string field only after the new copy is allocated, so an OOM
+/// leaves every existing owned slice valid for the caller's errdefer.
+fn replaceOwnedBytes(allocator: std.mem.Allocator, field: anytype, value: []const u8) !void {
+    const v = try allocator.dupe(u8, value);
+    if (field.*.len > 0) allocator.free(field.*);
+    field.* = v;
+}
+
+fn replaceOwnedOpt(allocator: std.mem.Allocator, field: *?[]const u8, value: []const u8) !void {
+    const v = try allocator.dupe(u8, value);
+    if (field.*) |old| allocator.free(old);
+    field.* = v;
+}
+
+fn applyEffectListOverride(allocator: std.mem.Allocator, cfg: *config_mod.Config, csv: []const u8) !void {
+    const list = try parseCsvList(allocator, csv);
+    errdefer freeOwnedList(allocator, list);
+    const cli_copy: ?[][]u8 = if (list.len > 0) try dupStringList(allocator, list) else null;
+    errdefer if (cli_copy) |copy| freeOwnedList(allocator, copy);
+
+    // An empty list clears the rotation list and leaves the `none` effect
+    // active, overriding workspace/monitor effect lists too.
+    const chosen: []const u8 = if (list.len > 0) list[0] else "none";
+    const new_effect = try allocator.dupe(u8, chosen);
+    errdefer allocator.free(new_effect);
+    const new_cli_effect = try allocator.dupe(u8, chosen);
+    errdefer allocator.free(new_cli_effect);
+
+    // Commit.
+    allocator.free(cfg.effect);
+    cfg.effect = new_effect;
+    freeOwnedList(allocator, cfg.effects);
+    cfg.effects = list;
+    if (cfg.cli.effects) |old| freeOwnedList(allocator, old);
+    cfg.cli.effects = cli_copy;
+    if (cfg.cli.effect) |old| allocator.free(old);
+    cfg.cli.effect = new_cli_effect;
+}
+
+fn applySingleEffectOverride(allocator: std.mem.Allocator, cfg: *config_mod.Config, value: []const u8) !void {
+    if (value.len == 0) return applyEffectListOverride(allocator, cfg, "");
+    // Prepare every allocation before mutating `cfg`.
+    const new_effect = try allocator.dupe(u8, value);
+    errdefer allocator.free(new_effect);
+    const new_cli_effect = try allocator.dupe(u8, value);
+    errdefer allocator.free(new_cli_effect);
+    const empty: [][]u8 = &.{};
+
+    allocator.free(cfg.effect);
+    cfg.effect = new_effect;
+    freeOwnedList(allocator, cfg.effects);
+    cfg.effects = empty;
+    if (cfg.cli.effects) |old| freeOwnedList(allocator, old);
+    cfg.cli.effects = null;
+    if (cfg.cli.effect) |old| allocator.free(old);
+    cfg.cli.effect = new_cli_effect;
+}
+
+fn applyWallpaperListOverride(allocator: std.mem.Allocator, cfg: *config_mod.Config, csv: []const u8) !void {
+    const list = try parseCsvList(allocator, csv);
+    errdefer freeOwnedList(allocator, list);
+    var cli_copy: ?[][]u8 = null;
+    if (list.len > 0) {
+        cli_copy = try dupStringList(allocator, list);
+        errdefer if (cli_copy) |copy| freeOwnedList(allocator, copy);
+    }
+    var new_wallpaper: ?[]const u8 = null;
+    if (list.len > 0) {
+        new_wallpaper = try allocator.dupe(u8, list[0]);
+    }
+    errdefer if (new_wallpaper) |wp| allocator.free(wp);
+    var new_cli_wallpaper: ?[]const u8 = null;
+    if (list.len > 0) {
+        new_cli_wallpaper = try allocator.dupe(u8, list[0]);
+    }
+    errdefer if (new_cli_wallpaper) |wp| allocator.free(wp);
+
+    // Commit. An empty list is an explicit CLI override meaning "no
+    // wallpaper": clear the global value and keep an empty marker in
+    // `cli.wallpapers` so workspace/monitor lists are overridden as well.
+    freeOwnedList(allocator, cfg.wallpapers);
+    cfg.wallpapers = list;
+    if (new_wallpaper) |wp| {
+        if (cfg.wallpaper) |old| allocator.free(old);
+        cfg.wallpaper = wp;
+        new_wallpaper = null;
+    } else if (cfg.wallpaper) |old| {
+        allocator.free(old);
+        cfg.wallpaper = null;
+    }
+    if (cfg.cli.wallpapers) |old| freeOwnedList(allocator, old);
+    if (list.len > 0) {
+        cfg.cli.wallpapers = cli_copy;
+        cli_copy = null;
+        if (new_cli_wallpaper) |wp| {
+            if (cfg.cli.wallpaper) |old| allocator.free(old);
+            cfg.cli.wallpaper = wp;
+            new_cli_wallpaper = null;
+        }
+    } else {
+        cfg.cli.wallpapers = @as([][]u8, &.{});
+        if (cfg.cli.wallpaper) |old| {
+            allocator.free(old);
+            cfg.cli.wallpaper = null;
+        }
+    }
+}
+
+fn applySingleWallpaperOverride(allocator: std.mem.Allocator, cfg: *config_mod.Config, value: []const u8) !void {
+    if (value.len == 0) return applyWallpaperListOverride(allocator, cfg, "");
+    const new_wp = try allocator.dupe(u8, value);
+    errdefer allocator.free(new_wp);
+    const new_cli_wp = try allocator.dupe(u8, value);
+    errdefer allocator.free(new_cli_wp);
+    const empty: [][]u8 = &.{};
+
+    if (cfg.wallpaper) |old| allocator.free(old);
+    cfg.wallpaper = new_wp;
+    freeOwnedList(allocator, cfg.wallpapers);
+    cfg.wallpapers = empty;
+    if (cfg.cli.wallpapers) |old| freeOwnedList(allocator, old);
+    cfg.cli.wallpapers = null;
+    if (cfg.cli.wallpaper) |old| allocator.free(old);
+    cfg.cli.wallpaper = new_cli_wp;
+}
+
 fn applyCliOverrides(allocator: std.mem.Allocator, loaded: config_mod.Config, cli: *const cli_mod.CliArgs) !config_mod.Config {
     var cfg = loaded;
     errdefer config_mod.deinit(&cfg, allocator);
-    if (cli.effect_name) |e| {
-        const v = try allocator.dupe(u8, e);
-        allocator.free(cfg.effect);
-        cfg.effect = v;
+    if (cli.theme_name) |tn| {
+        try replaceOwnedOpt(allocator, &cfg.theme, tn);
+        try replaceOwnedOpt(allocator, &cfg.cli.theme, tn);
     }
     if (cli.shader_path) |sp| {
-        const v = try allocator.dupe(u8, sp);
-        allocator.free(cfg.shader);
-        cfg.shader = v;
+        try replaceOwnedBytes(allocator, &cfg.shader, sp);
+        try replaceOwnedOpt(allocator, &cfg.cli.shader, sp);
     }
     if (cli.shader_dir) |sd| {
-        const v = try config_mod.expandHome(allocator, sd);
-        if (cfg.shader_dir) |old| allocator.free(old);
-        cfg.shader_dir = v;
+        const expanded = try config_mod.expandHome(allocator, sd);
+        defer allocator.free(expanded);
+        try replaceOwnedOpt(allocator, &cfg.shader_dir, expanded);
+        try replaceOwnedOpt(allocator, &cfg.cli.shader_dir, expanded);
     }
     if (cli.sprite_dir) |sd| {
-        const v = try config_mod.expandHome(allocator, sd);
-        if (cfg.sprite_dir) |old| allocator.free(old);
-        cfg.sprite_dir = v;
-    }
-    if (cli.theme_name) |tn| {
-        const v = try allocator.dupe(u8, tn);
-        if (cfg.theme) |old| allocator.free(old);
-        cfg.theme = v;
+        const expanded = try config_mod.expandHome(allocator, sd);
+        defer allocator.free(expanded);
+        try replaceOwnedOpt(allocator, &cfg.sprite_dir, expanded);
+        try replaceOwnedOpt(allocator, &cfg.cli.sprite_dir, expanded);
     }
     if (cli.output) |o| {
-        const v = try allocator.dupe(u8, o);
-        if (cfg.output) |old| allocator.free(old);
-        cfg.output = v;
+        try replaceOwnedOpt(allocator, &cfg.output, o);
         // Pinning from the command line changes the wait default too.
         if (!cfg.output_wait_set) cfg.output_wait = config_mod.defaultOutputWait(cfg.output);
     }
+    if (cli.effects) |es| {
+        try applyEffectListOverride(allocator, &cfg, es);
+    }
+    if (cli.effect_name) |e| {
+        if (std.mem.indexOfScalar(u8, e, ',') != null) {
+            try applyEffectListOverride(allocator, &cfg, e);
+        } else {
+            try applySingleEffectOverride(allocator, &cfg, e);
+        }
+    }
+    if (cli.wallpaper) |w| {
+        try applySingleWallpaperOverride(allocator, &cfg, w);
+    }
+    if (cli.wallpapers) |ws| {
+        try applyWallpaperListOverride(allocator, &cfg, ws);
+    }
+    if (cli.wallpaper_fit) |v| {
+        try replaceOwnedBytes(allocator, &cfg.wallpaper_fit, v);
+        try replaceOwnedOpt(allocator, &cfg.cli.wallpaper_fit, v);
+    }
+    if (cli.wallpaper_order) |v| { cfg.wallpaper_order = config_mod.parseOrderStr(v); cfg.cli.wallpaper_order = cfg.wallpaper_order; }
+    if (cli.wallpaper_interval) |v| { cfg.wallpaper_interval = parseIntervalArg(v); cfg.cli.wallpaper_interval = cfg.wallpaper_interval; }
+    if (cli.wallpaper_recursive) |v| { if (parseBoolArg(v)) |b| { cfg.wallpaper_recursive = b; cfg.cli.wallpaper_recursive = b; } }
+    if (cli.wallpaper_rotation_defer_visible) |v| { if (parseBoolArg(v)) |b| { cfg.wallpaper_rotation_defer_while_visible = b; cfg.cli.wallpaper_rotation_defer_while_visible = b; } }
+    if (cli.effect_order) |v| { cfg.effect_order = config_mod.parseOrderStr(v); cfg.cli.effect_order = cfg.effect_order; }
+    if (cli.effect_interval) |v| { cfg.effect_interval = parseIntervalArg(v); cfg.cli.effect_interval = cfg.effect_interval; }
+    if (cli.preload_wallpapers) |v| { if (parseBoolArg(v)) |b| { cfg.preload_wallpapers = b; cfg.cli.preload_wallpapers = b; } }
     return cfg;
 }
 
-/// Hot-reload the TOML config. Replaces global defaults only; caller applies
-/// the effective per-workspace config afterwards.
-fn reloadConfig(
-    allocator: std.mem.Allocator,
-    cfg: *config_mod.Config,
-    trans: *transition.TransitionState,
-    active_output: []const u8,
-) !void {
-    var new_cfg = try config_mod.load(allocator, cfg.config_path);
-    errdefer config_mod.deinit(&new_cfg, allocator);
-
-    trans.transition_duration = new_cfg.transition_duration;
-    trans.cursor_smoothing = new_cfg.cursor_smoothing;
-    trans.geometry_smoothing = new_cfg.geometry_smoothing;
-
-    // The layer surface is bound to its output when it is created, so this
-    // one cannot hot-apply. Compare against the output actually in use rather
-    // than against cfg.output: a reload re-reads the file without re-applying
-    // CLI overrides, so cfg.output would report the file's value even when
-    // --output won at startup.
-    if (new_cfg.output) |want| {
-        if (!std.mem.eql(u8, want, active_output))
-            log.warn("output changed to '{s}' — restart hyprglaze to apply", .{want});
-    }
-
-    config_mod.deinit(cfg, allocator);
-    cfg.* = new_cfg;
+/// Shader path to compile for an effect: explicit configured shader wins,
+/// otherwise the effect's default. Always expanded (home-relative -> absolute)
+/// so renderer comparisons work against `r.shader_path`.
+fn resolveShaderForEffect(allocator: std.mem.Allocator, effect_name: []const u8, configured_shader: []const u8) ![]const u8 {
+    const desired = if (configured_shader.len > 0)
+        configured_shader
+    else
+        effects.Effect.defaultShaderFor(effect_name) orelse return error.UnknownEffect;
+    return config_mod.expandHome(allocator, desired);
 }
 
-/// Apply per-workspace effect/shader/theme/wallpaper overrides (fallback to global).
-/// `cfg` holds the global defaults (not mutated).
-fn applyWorkspaceConfig(
+fn preloadWallpaperStep(
+    r: *renderer_mod.Renderer,
+    rc: *const config_mod.RotationConfig,
+    ws_key: []const u8,
+    step: usize,
+) void {
+    const actual = r.resolveWallpaperCandidate(rc.wallpapers, ws_key, step, rc.wallpaper_order, rc.wallpaper_recursive) catch return;
+    defer r.allocator.free(actual);
+    // decodeAsync duplicates the path and tracks/joinable thread lifetime;
+    // preload failure is harmless (the display path will decode instead).
+    _ = r.decodeAsync(actual);
+}
+
+fn applyRotationSelection(
     allocator: std.mem.Allocator,
     cfg: *config_mod.Config,
     r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
     ws_id: i64,
+    wp_step: usize,
+    fx_index: usize,
+    force_apply: bool,
 ) !void {
-    const eff = config_mod.effectiveForWorkspace(cfg, ws_id);
+    var rc = try config_mod.workspaceRotationForMonitor(cfg, allocator, monitor_name, ws_id);
+    defer config_mod.freeRotationConfig(allocator, &rc);
 
-    const resolved_shader = try config_mod.expandHome(allocator, eff.shader);
-    defer allocator.free(resolved_shader);
+    const effect_name = if (rc.effects.len > 0) rc.effects[fx_index % rc.effects.len] else cfg.effect;
+    const eff = config_mod.effectiveForMonitorWorkspace(cfg, monitor_name, ws_id);
+    const effective_shader = try resolveShaderForEffect(allocator, effect_name, eff.shader);
+    defer allocator.free(effective_shader);
 
-    const effect_same = std.mem.eql(u8, r.effect_name, eff.effect);
-    const shader_same = std.mem.eql(u8, r.shader_path, resolved_shader);
+    const effect_same = std.mem.eql(u8, r.effect_name, effect_name);
+    const shader_same = std.mem.eql(u8, r.shader_path, effective_shader);
     const theme_same = blk: {
         const cur = if (r.pal) |*p| p.themeName() else null;
         if (cur == null and eff.theme == null) break :blk true;
         if (cur == null or eff.theme == null) break :blk false;
         break :blk std.ascii.eqlIgnoreCase(cur.?, eff.theme.?);
     };
-    const wp_same = blk: {
-        const cur = r.wallpaper_path;
-        if (cur == null and eff.wallpaper == null) break :blk true;
-        if (cur == null or eff.wallpaper == null) break :blk false;
-        break :blk std.mem.eql(u8, cur.?, eff.wallpaper.?);
-    };
-    if (effect_same and shader_same and theme_same and wp_same) return;
+    if (force_apply or !(effect_same and shader_same and theme_same)) {
+        var new_cfg = cfg.*;
+        new_cfg.effect = effect_name;
+        new_cfg.shader = effective_shader;
+        new_cfg.theme = eff.theme;
 
-    var new_cfg = cfg.*;
-    new_cfg.effect = eff.effect;
-    new_cfg.shader = resolved_shader;
-    new_cfg.theme = eff.theme;
-    new_cfg.wallpaper = eff.wallpaper;
+        var old_cfg = cfg.*;
+        old_cfg.effect = r.effect_name;
+        old_cfg.shader = r.shader_path;
+        old_cfg.theme = if (r.pal) |*p| p.themeName() else null;
+        old_cfg.wallpaper = r.wallpaper_path;
 
-    var old_cfg = cfg.*;
-    old_cfg.effect = r.effect_name;
-    old_cfg.shader = r.shader_path;
-    old_cfg.theme = if (r.pal) |*p| p.themeName() else null;
-    old_cfg.wallpaper = r.wallpaper_path;
+        try r.applyConfig(&old_cfg, &new_cfg, force_apply);
+    }
 
-    try r.applyConfig(&old_cfg, &new_cfg);
     var ws_buf: [16]u8 = undefined;
     const ws_key = std.fmt.bufPrint(&ws_buf, "{d}", .{ws_id}) catch "0";
-    r.setWallpaper(eff.wallpaper, ws_key);
+    r.setWallpaperFit(eff.wallpaper_fit);
+    if (rc.wallpapers.len > 0) {
+        const actual = r.resolveWallpaperCandidate(rc.wallpapers, ws_key, wp_step, rc.wallpaper_order, rc.wallpaper_recursive) catch |err| {
+            log.warn("wallpaper resolve failed for workspace {d}: {}", .{ ws_id, err });
+            r.setWallpaper(null, ws_key);
+            return;
+        };
+        defer r.allocator.free(actual);
+        r.setWallpaper(actual, ws_key);
+    } else {
+        r.setWallpaper(null, ws_key);
+    }
+}
+
+/// Apply per-workspace config from scratch (fallback path when rotation
+/// state could not be initialised).
+fn applyWorkspaceConfig(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    ws_id: i64,
+) !void {
+    try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, 0, 0, false);
+}
+
+fn ensureRotationForWorkspace(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    states: *std.ArrayList(WsRotationState),
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+    now: f64,
+) !void {
+    for (states.items) |*st| {
+        if (st.ws_id == ws_id) {
+            // Catch up any rotation that came due while this workspace was
+            // hidden before showing it; with is_visible=false a due wallpaper
+            // is applied immediately instead of being deferred.
+            tickRotationForWorkspace(allocator, cfg, r, monitor_name, states, prng, ws_id, now, false) catch {};
+            try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, st.wp_shown_index, st.fx_index, false);
+            return;
+        }
+    }
+    try initRotationForWorkspace(allocator, cfg, r, monitor_name, states, prng, ws_id, now, true);
+}
+
+fn initRotationForWorkspace(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    states: *std.ArrayList(WsRotationState),
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+    now: f64,
+    apply_now: bool,
+) !void {
+    var rc = try config_mod.workspaceRotationForMonitor(cfg, allocator, monitor_name, ws_id);
+    defer config_mod.freeRotationConfig(allocator, &rc);
+
+    const fx_index = effectIndexForStep(rc.effects.len, 0, rc.effect_order, 0, prng, ws_id);
+    const wp_next_at = if (rc.wallpaper_interval.enabled() and rc.wallpapers.len > 0) now + nextInterval(rc.wallpaper_interval, prng) else 0;
+    const fx_next_at = if (rc.effect_interval.enabled() and rc.effects.len > 1) now + nextInterval(rc.effect_interval, prng) else 0;
+
+    if (apply_now) {
+        try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, 0, fx_index, false);
+    }
+
+    const st = try findOrCreateWsRotation(states, allocator, ws_id);
+    st.wp_index = 0;
+    st.wp_shown_index = 0;
+    st.wp_pending = false;
+    st.fx_step = 0;
+    st.fx_index = fx_index;
+    st.wp_next_at = wp_next_at;
+    st.fx_next_at = fx_next_at;
+
+    // Warm the next wallpaper only when rotation will actually use it and
+    // preloading is enabled for this workspace/monitor/global scope.
+    const eff = config_mod.effectiveForMonitorWorkspace(cfg, monitor_name, ws_id);
+    if (eff.preload_wallpapers and rc.wallpaper_interval.enabled() and rc.wallpapers.len > 0) {
+        var ws_buf: [16]u8 = undefined;
+        const ws_key = std.fmt.bufPrint(&ws_buf, "{d}", .{ws_id}) catch "0";
+        preloadWallpaperStep(r, &rc, ws_key, 1);
+    }
+}
+
+fn tickRotationForWorkspace(
+    allocator: std.mem.Allocator,
+    cfg: *config_mod.Config,
+    r: *renderer_mod.Renderer,
+    monitor_name: ?[]const u8,
+    states: *std.ArrayList(WsRotationState),
+    prng: *std.Random.DefaultPrng,
+    ws_id: i64,
+    now: f64,
+    is_visible: bool,
+) !void {
+    // Called every frame for the visible workspace: stay allocation-free
+    // unless something is actually due (or a deferred wallpaper can now be
+    // applied on the hidden workspace).
+    var found: ?*WsRotationState = null;
+    for (states.items) |*it| {
+        if (it.ws_id == ws_id) {
+            found = it;
+            break;
+        }
+    }
+    const st = found orelse return;
+
+    const fx_due = st.fx_next_at > 0 and now >= st.fx_next_at;
+    const wp_due = st.wp_next_at > 0 and now >= st.wp_next_at;
+    const pending_hidden = st.wp_pending and !is_visible;
+    if (!fx_due and !wp_due and !pending_hidden) return;
+
+    var rc = try config_mod.workspaceRotationForMonitor(cfg, allocator, monitor_name, ws_id);
+    defer config_mod.freeRotationConfig(allocator, &rc);
+
+    // Effect rotation (immediate). Keep showing the old wallpaper if a
+    // deferred wallpaper change is still pending.
+    if (fx_due) {
+        if (rc.effect_interval.enabled() and rc.effects.len > 1) {
+            const next_step = st.fx_step + 1;
+            const next_index = effectIndexForStep(rc.effects.len, next_step, rc.effect_order, st.fx_index, prng, ws_id);
+            const next_at = now + nextInterval(rc.effect_interval, prng);
+            try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, st.wp_shown_index, next_index, false);
+            st.fx_step = next_step;
+            st.fx_index = next_index;
+            st.fx_next_at = next_at;
+        } else {
+            st.fx_next_at = 0;
+        }
+    }
+
+    // Wallpaper rotation. A single source may be a directory with many
+    // images, so `wallpapers.len == 1` must still rotate.
+    if (wp_due) {
+        if (rc.wallpaper_interval.enabled() and rc.wallpapers.len > 0) {
+            const next_index = st.wp_index + 1;
+            const next_at = now + nextInterval(rc.wallpaper_interval, prng);
+            if (is_visible and rc.wallpaper_rotation_defer_while_visible) {
+                st.wp_index = next_index;
+                st.wp_next_at = next_at;
+                st.wp_pending = true;
+                var ws_buf: [16]u8 = undefined;
+                const ws_key = std.fmt.bufPrint(&ws_buf, "{d}", .{ws_id}) catch "0";
+                const eff = config_mod.effectiveForMonitorWorkspace(cfg, monitor_name, ws_id);
+                if (eff.preload_wallpapers) preloadWallpaperStep(r, &rc, ws_key, st.wp_index);
+            } else {
+                try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, next_index, st.fx_index, false);
+                st.wp_index = next_index;
+                st.wp_next_at = next_at;
+                st.wp_pending = false;
+                st.wp_shown_index = next_index;
+            }
+        } else {
+            st.wp_next_at = 0;
+        }
+    }
+
+    // Apply a wallpaper chosen while visible once the workspace is hidden.
+    if (st.wp_pending and !is_visible) {
+        try applyRotationSelection(allocator, cfg, r, monitor_name, ws_id, st.wp_index, st.fx_index, false);
+        st.wp_pending = false;
+        st.wp_shown_index = st.wp_index;
+    }
 }
 
 fn sceneOf(

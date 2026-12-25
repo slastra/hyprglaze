@@ -186,7 +186,7 @@ vec3 paint(vec3 light, float rim, float far, vec3 bg, vec3 keyc, vec3 skyc) {
 
 void main() {
     vec2 fc = gl_FragCoord.xy;
-    vec3 bg = (iHasWallpaper == 1) ? texture(iWallpaper, vec2(gl_FragCoord.x / iResolution.x, 1.0 - (gl_FragCoord.y / iResolution.y))).rgb : ((iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06));
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.04, 0.04, 0.06)));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     int ks = int(iOrbLook.x);
     int fs = int(iOrbLook.y);

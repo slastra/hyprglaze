@@ -64,6 +64,7 @@ pub const Renderer = struct {
     pal: ?palette_mod.Palette,
     /// Expanded path of the loaded fragment shader, owned.
     shader_path: []const u8,
+    monitor_name: ?[]u8 = null,
     /// Whether `egl` and `prog` are live.
     gl_live: bool,
     /// Surface size in BUFFER pixels, which on a scaled output are larger
@@ -85,6 +86,7 @@ pub const Renderer = struct {
     wallpaper_tex: c.GLuint = 0,
     wallpaper_w: f32 = 0,
     wallpaper_h: f32 = 0,
+    wallpaper_fit: c_int = 0,
     wallpaper_path: ?[]u8 = null,
     wallpaper_context: ?[]u8 = null,
     pending_wallpaper_path: ?[]u8 = null,
@@ -112,6 +114,7 @@ pub const Renderer = struct {
         pal: ?palette_mod.Palette,
         shader_path: []const u8,
         frag_source: [:0]const u8,
+        monitor_name: ?[]const u8,
     ) !Renderer {
         var egl = egl_mod.EglState.init(wl.display, wl.egl_window.?) catch |err| {
             log.err("EGL init failed: {}", .{err});
@@ -137,6 +140,8 @@ pub const Renderer = struct {
 
         const path = try allocator.dupe(u8, shader_path);
         errdefer allocator.free(path);
+        const mon_name: ?[]u8 = if (monitor_name) |m| try allocator.dupe(u8, m) else null;
+        errdefer if (mon_name) |m| allocator.free(m);
 
         var prog = shader_mod.ShaderProgram.init(frag_source) catch |err| {
             log.err("shader compilation failed: {}", .{err});
@@ -154,6 +159,7 @@ pub const Renderer = struct {
             .effect_name = effect.cliNameOf(),
             .pal = pal,
             .shader_path = path,
+            .monitor_name = mon_name,
             .gl_live = true,
             .width = w,
             .height = h,
@@ -169,6 +175,7 @@ pub const Renderer = struct {
         self.waitWorkers();
         self.release();
         self.allocator.free(self.shader_path);
+        if (self.monitor_name) |m| self.allocator.free(m);
         if (self.wallpaper_path) |p| self.allocator.free(p);
         self.wallpaper_path = null;
         if (self.wallpaper_context) |p| self.allocator.free(p);
@@ -360,6 +367,7 @@ pub const Renderer = struct {
             .wallpaper_tex = self.wallpaper_tex,
             .wallpaper_w = self.wallpaper_w,
             .wallpaper_h = self.wallpaper_h,
+            .wallpaper_fit = self.wallpaper_fit,
         });
     }
 
@@ -723,12 +731,16 @@ pub const Renderer = struct {
     }
 
     fn preloadWorkspaceWallpaper(self: *Renderer, ws_id: i64, list: *std.ArrayList(PreloadItem)) void {
-        const eff = config_mod.effectiveForWorkspace(self.cfg, ws_id);
+        const eff = config_mod.effectiveForMonitorWorkspace(self.cfg, self.monitor_name, ws_id);
         if (!eff.preload_wallpapers) return;
-        const wp = eff.wallpaper orelse return;
+
         var ws_buf: [16]u8 = undefined;
         const ws_key = std.fmt.bufPrint(&ws_buf, "{d}", .{ws_id}) catch return;
-        const actual = self.resolveWallpaperActualPath(wp, ws_key) catch return;
+        var rc = config_mod.workspaceRotationForMonitor(self.cfg, self.allocator, self.monitor_name, ws_id) catch return;
+        defer config_mod.freeRotationConfig(self.allocator, &rc);
+        if (rc.wallpapers.len == 0) return;
+
+        const actual = self.resolveWallpaperCandidate(rc.wallpapers, ws_key, 0, rc.wallpaper_order, rc.wallpaper_recursive) catch return;
         for (list.items) |it| {
             if (std.mem.eql(u8, it.path, actual)) {
                 self.allocator.free(actual);
@@ -777,64 +789,147 @@ pub const Renderer = struct {
         self.preloadWallpapersFromConfigAsync();
     }
 
+    fn wallpaperSeed(sources: []const []const u8, context_key: []const u8) u64 {
+        var h = std.hash.Wyhash.init(0xC3A5_C85C_97CB_3127);
+        const sig = std.mem.span(std.c.getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse "nosig");
+        h.update(sig);
+        h.update("|");
+        h.update(context_key);
+        for (sources) |src| {
+            h.update("|");
+            h.update(src);
+        }
+        return h.final();
+    }
+
+    fn randomPick(seed: u64, step: usize, n: usize) usize {
+        var h = std.hash.Wyhash.init(seed ^ @as(u64, @intCast(step)));
+        return @intCast(h.final() % @as(u64, @intCast(n)));
+    }
+
+    /// Deterministic random pick per step, avoiding an immediate repeat of
+    /// the previous step's actual pick. Replaying from step 0 keeps the
+    /// result identical between display, preload, and monitor instances.
+    fn randomNonRepeat(seed: u64, index: usize, n: usize) usize {
+        if (n <= 1) return 0;
+        var prev = randomPick(seed, 0, n);
+        var i: usize = 1;
+        while (i <= index) : (i += 1) {
+            var p = randomPick(seed, i, n);
+            if (p == prev) p = (p + 1) % n;
+            prev = p;
+        }
+        return prev;
+    }
+
+    /// Resolve the concrete wallpaper for `step` from all configured sources
+    /// (files and/or directories, optionally recursive). One resolver serves
+    /// both display and preload so they always agree on the selected file.
+    pub fn resolveWallpaperCandidate(
+        self: *Renderer,
+        sources: []const []const u8,
+        context_key: []const u8,
+        index: usize,
+        order: config_mod.RotationOrder,
+        recursive: bool,
+    ) ![]u8 {
+        var items: std.ArrayList(WallpaperItem) = .empty;
+        defer {
+            for (items.items) |it| self.allocator.free(it.name);
+            items.deinit(self.allocator);
+        }
+        var saw_dir = false;
+
+        for (sources) |source| {
+            if (source.len == 0) continue;
+            const resolved = try self.resolvePath(source);
+            defer self.allocator.free(resolved);
+
+            var dirs: std.ArrayList([]u8) = .empty;
+            defer {
+                for (dirs.items) |p_| self.allocator.free(p_);
+                dirs.deinit(self.allocator);
+            }
+            const root_dup = try self.allocator.dupe(u8, resolved);
+            dirs.append(self.allocator, root_dup) catch |err| {
+                self.allocator.free(root_dup);
+                return err;
+            };
+            var opened_dir = false;
+            var di: usize = 0;
+            while (di < dirs.items.len) : (di += 1) {
+                const cur_dir_path = dirs.items[di];
+                var cur = std.Io.Dir.cwd().openDir(iohelp.io(), cur_dir_path, .{ .iterate = true }) catch continue;
+                defer cur.close(iohelp.io());
+                if (di == 0) opened_dir = true;
+                var it = cur.iterate();
+                while (try it.next(iohelp.io())) |entry| {
+                    if (entry.name.len == 0 or entry.name[0] == '.') continue;
+                    if (entry.kind == .directory) {
+                        if (!recursive) continue;
+                        const sub = try std.fs.path.join(self.allocator, &.{ cur_dir_path, entry.name });
+                        dirs.append(self.allocator, sub) catch |err| {
+                            self.allocator.free(sub);
+                            return err;
+                        };
+                        continue;
+                    }
+                    if (entry.kind != .file) continue;
+                    if (!isImageFile(entry.name)) continue;
+                    const full = try std.fs.path.join(self.allocator, &.{ cur_dir_path, entry.name });
+                    var mtime: i128 = 0;
+                    if (iohelp.statPath(full)) |st| mtime = st.mtime_ns;
+                    try appendWallpaperItem(&items, self.allocator, full, mtime);
+                }
+            }
+            if (opened_dir) {
+                saw_dir = true;
+            } else {
+                // Not a directory: treat as a direct file path (or an
+                // inaccessible path, which decode will report cleanly).
+                var mtime: i128 = 0;
+                if (iohelp.statPath(resolved)) |st| mtime = st.mtime_ns;
+                try appendWallpaperItem(&items, self.allocator, try self.allocator.dupe(u8, resolved), mtime);
+            }
+        }
+        if (items.items.len == 0) return if (saw_dir) error.NoWallpapersInDir else error.NoWallpapers;
+
+        switch (order) {
+            .descending => std.mem.sort(WallpaperItem, items.items, {}, wallpaperItemLessDesc),
+            .newest => std.mem.sort(WallpaperItem, items.items, {}, wallpaperItemLessNewest),
+            .oldest => std.mem.sort(WallpaperItem, items.items, {}, wallpaperItemLessOldest),
+            else => std.mem.sort(WallpaperItem, items.items, {}, wallpaperItemLessAsc),
+        }
+
+        const n = items.items.len;
+        const seed = wallpaperSeed(sources, context_key);
+        const pick: usize = switch (order) {
+            .ascending, .descending, .newest, .oldest => index % n,
+            .random_shuffle => blk: {
+                // Deterministic full-cycle shuffle (Fisher-Yates seeded per
+                // session/source/context/cycle), reshuffled each cycle.
+                const cycle = index / n;
+                const pos = index % n;
+                const cycle_seed = seed ^ (@as(u64, @intCast(cycle)) *% 0x9E37_79B9_7F4A_7C15);
+                var prng = std.Random.DefaultPrng.init(cycle_seed);
+                var i: usize = n - 1;
+                while (i > 0) : (i -= 1) {
+                    const j = prng.random().uintLessThan(usize, i + 1);
+                    std.mem.swap(WallpaperItem, &items.items[i], &items.items[j]);
+                }
+                break :blk pos;
+            },
+            .random, .default => randomNonRepeat(seed, index, n),
+        };
+        return try self.allocator.dupe(u8, items.items[pick].name);
+    }
+
     fn isImageFile(name: []const u8) bool {
         const ext = std.fs.path.extension(name);
         const e = ext;
         return std.ascii.eqlIgnoreCase(e, ".jpg") or std.ascii.eqlIgnoreCase(e, ".jpeg") or
             std.ascii.eqlIgnoreCase(e, ".png") or std.ascii.eqlIgnoreCase(e, ".webp") or
             std.ascii.eqlIgnoreCase(e, ".bmp");
-    }
-
-    fn pickWallpaperFromDir(self: *Renderer, dir_path: []const u8, original_path: []const u8, context_key: []const u8) ![]u8 {
-        var dir = try std.Io.Dir.cwd().openDir(iohelp.io(), dir_path, .{ .iterate = true });
-        defer dir.close(iohelp.io());
-
-        var names: std.ArrayList([]u8) = .empty;
-        defer {
-            for (names.items) |n| self.allocator.free(n);
-            names.deinit(self.allocator);
-        }
-
-        var it = dir.iterate();
-        while (try it.next(iohelp.io())) |entry| {
-            if (entry.name.len == 0 or entry.name[0] == '.') continue;
-            if (entry.kind != .file) continue;
-            if (!isImageFile(entry.name)) continue;
-            const duped = try self.allocator.dupe(u8, entry.name);
-            try names.append(self.allocator, duped);
-        }
-        if (names.items.len == 0) return error.NoWallpapersInDir;
-
-        // Sort for stable ordering.
-        std.mem.sort([]u8, names.items, {}, struct {
-            fn lessThan(_: void, a: []u8, b: []u8) bool {
-                return std.ascii.orderIgnoreCase(a, b) == .lt;
-            }
-        }.lessThan);
-
-        // Session-stable random selection (same across instances in same Hyprland session).
-        const sig = std.mem.span(std.c.getenv("HYPRLAND_INSTANCE_SIGNATURE") orelse "nosig");
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(sig);
-        hasher.update("|");
-        hasher.update(original_path);
-        hasher.update("|");
-        hasher.update(context_key);
-        const h = hasher.final();
-        const idx = @as(usize, @intCast(h % @as(u64, @intCast(names.items.len))));
-        return try std.fs.path.join(self.allocator, &.{ dir_path, names.items[idx] });
-    }
-
-    fn resolveWallpaperActualPath(self: *Renderer, path: []const u8, context_key: []const u8) ![]u8 {
-        const resolved = try self.resolvePath(path);
-        defer self.allocator.free(resolved);
-
-        if (std.Io.Dir.cwd().openDir(iohelp.io(), resolved, .{ .iterate = true })) |d| {
-            var dd = d;
-            dd.close(iohelp.io());
-            return try self.pickWallpaperFromDir(resolved, path, context_key);
-        } else |_| {}
-        return try self.allocator.dupe(u8, resolved);
     }
 
     fn uploadWallpaperImage(self: *Renderer, path: []const u8, context_key: []const u8, img: CachedImage) !void {
@@ -851,8 +946,9 @@ pub const Renderer = struct {
         c.glBindTexture(c.GL_TEXTURE_2D, tex);
         c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
         c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        const wrap: c_int = if (self.wallpaper_fit == 3) c.GL_REPEAT else c.GL_CLAMP_TO_EDGE;
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, wrap);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, wrap);
         c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA, img.w, img.h, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, img.pixels.ptr);
         c.glBindTexture(c.GL_TEXTURE_2D, 0);
 
@@ -868,41 +964,43 @@ pub const Renderer = struct {
         self.wallpaper_context = new_ctx;
     }
 
+    /// `path` must already be a concrete image path (resolved by
+    /// `resolveWallpaperCandidate`); directories are handled there so every
+    /// caller/preload uses the same selection.
     fn loadWallpaper(self: *Renderer, path: []const u8, context_key: []const u8) !void {
         if (path.len == 0) {
             self.clearWallpaper();
             return;
         }
-        // no-op if same path+context already loaded
+        // Same resolved image already displayed: keep the texture even if
+        // the call came from a different workspace/context key. Keep a
+        // pending decode only when it belongs to the same workspace (an
+        // effect rotation on that workspace must not cancel its deferred
+        // wallpaper); a different workspace's pending state is stale.
         if (self.wallpaper_path) |p| {
             if (std.mem.eql(u8, p, path) and self.wallpaper_tex != 0) {
-                if (self.wallpaper_context) |ck| {
-                    if (std.mem.eql(u8, ck, context_key)) {
-                        self.clearPendingWallpaper();
-                        return;
-                    }
-                }
+                self.clearDecodeFailure(path);
+                // This request is already satisfied; any in-flight decode is
+                // stale and must not replace the displayed image later.
+                self.clearPendingWallpaper();
+                return;
             }
         }
-
-        const actual_path = try self.resolveWallpaperActualPath(path, context_key);
-        defer self.allocator.free(actual_path);
-
         // A previous background decode failed: retry this path now instead
         // of leaving the pending state stuck forever.
-        if (self.hasDecodeFailure(actual_path)) {
-            self.clearDecodeFailure(actual_path);
+        if (self.hasDecodeFailure(path)) {
+            self.clearDecodeFailure(path);
             self.clearPendingWallpaper();
         } else if (self.pending_wallpaper_actual) |ap| {
             // Same image already decoding in the background: don't restart it.
-            if (std.mem.eql(u8, ap, actual_path)) return;
+            if (std.mem.eql(u8, ap, path)) return;
         }
 
         // Fast path: already decoded/shared-ready
-        if (self.getCachedImageIfReady(actual_path)) |img| {
+        if (self.getCachedImageIfReady(path)) |img| {
             try self.uploadWallpaperImage(path, context_key, img);
             self.clearPendingWallpaper();
-            log.info("wallpaper loaded: {s} ({d}x{d})", .{ actual_path, img.w, img.h });
+            log.info("wallpaper loaded: {s} ({d}x{d})", .{ path, img.w, img.h });
             return;
         }
 
@@ -912,16 +1010,16 @@ pub const Renderer = struct {
         errdefer self.allocator.free(p);
         const ck = try self.allocator.dupe(u8, context_key);
         errdefer self.allocator.free(ck);
-        const actual = try self.allocator.dupe(u8, actual_path);
+        const actual = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(actual);
         self.pending_wallpaper_path = p;
         self.pending_wallpaper_context = ck;
         self.pending_wallpaper_actual = actual;
 
-        if (self.decodeAsync(actual_path)) return;
+        if (self.decodeAsync(path)) return;
         // Thread spawn failed: decode synchronously rather than leaving the
         // workspace without a wallpaper.
-        const img = self.getOrDecodeImage(actual_path) catch |err| {
+        const img = self.getOrDecodeImage(path) catch |err| {
             self.clearPendingWallpaper();
             return err;
         };
@@ -930,6 +1028,26 @@ pub const Renderer = struct {
             return err;
         };
         self.clearPendingWallpaper();
+    }
+
+    pub fn setWallpaperFit(self: *Renderer, fit: []const u8) void {
+        const v: c_int = if (std.ascii.eqlIgnoreCase(fit, "cover"))
+            1
+        else if (std.ascii.eqlIgnoreCase(fit, "contain"))
+            2
+        else if (std.ascii.eqlIgnoreCase(fit, "tile"))
+            3
+        else
+            0; // fill
+        if (v == self.wallpaper_fit) return;
+        self.wallpaper_fit = v;
+        if (self.gl_live and self.wallpaper_tex != 0) {
+            c.glBindTexture(c.GL_TEXTURE_2D, self.wallpaper_tex);
+            const wrap: c_int = if (v == 3) c.GL_REPEAT else c.GL_CLAMP_TO_EDGE;
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, wrap);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, wrap);
+            c.glBindTexture(c.GL_TEXTURE_2D, 0);
+        }
     }
 
     pub fn setWallpaper(self: *Renderer, path: ?[]const u8, context_key: []const u8) void {
@@ -967,45 +1085,108 @@ pub const Renderer = struct {
     /// Apply the renderer half of a config reload: theme, effect (always
     /// re-initialised, so per-effect params apply even when the effect name
     /// is unchanged), and shader. `old` is the config still in force, `new`
-    /// the one being loaded; the caller commits `new` only on success. The
-    /// new effect is built before the old one is torn down, so if it fails
-    /// the running effect stays intact.
-    pub fn applyConfig(self: *Renderer, old: *const config_mod.Config, new: *const config_mod.Config) !void {
-        if (!strEql(old.theme, new.theme)) {
-            if (new.theme) |theme_name| {
-                self.pal = try palette_mod.loadTheme(self.allocator, theme_name);
-                log.info("theme reloaded: {s}", .{theme_name});
-            } else {
-                self.pal = null;
-            }
-        }
-
-        const fresh = effects.Effect.init(new.effect, self.allocator, self.width, self.height, new) catch |err| {
+    /// the one being loaded; the caller commits `new` only on success.
+    /// Everything fallible (palette load, effect init, shader compile) is
+    /// prepared before any live state is replaced, so a failed reload leaves
+    /// the running pipeline intact.
+    pub fn applyConfig(self: *Renderer, old: *const config_mod.Config, new: *const config_mod.Config, force: bool) !void {
+        // Build the replacement effect first; this is the most likely
+        // failure point (bad name/params).
+        var fresh = effects.Effect.init(new.effect, self.allocator, self.width, self.height, new) catch |err| {
             log.warn("effect '{s}' failed: {} — keeping the current effect", .{ new.effect, err });
             return err;
         };
+        errdefer fresh.deinit();
+
+        var new_pal = self.pal;
+        const theme_changed = force or !strEql(old.theme, new.theme);
+        if (theme_changed) {
+            if (new.theme) |theme_name| {
+                new_pal = palette_mod.loadTheme(self.allocator, theme_name) catch |err| {
+                    log.warn("theme '{s}' failed: {} — keeping the current theme", .{ theme_name, err });
+                    return err;
+                };
+            } else {
+                new_pal = null;
+            }
+        }
+
+        // Shader — explicit config, else the new effect's default.
+        const desired = if (new.shader.len > 0) new.shader else fresh.defaultShader();
+        const new_path = try config_mod.expandHome(self.allocator, desired);
+        errdefer self.allocator.free(new_path);
+
+        var new_prog: ?shader_mod.ShaderProgram = null;
+        const shader_changed = force or !std.mem.eql(u8, new_path, self.shader_path);
+        if (shader_changed) {
+            new_prog = try compileShader(self.allocator, new_path);
+            if (new_pal) |*p| new_prog.?.setPalette(p);
+        } else {
+            if (new_pal) |*p| self.prog.setPalette(p);
+        }
+
+        // Commit. From here on nothing can fail.
         const name_changed = !std.mem.eql(u8, old.effect, new.effect);
         self.install(fresh);
         log.info("effect {s}: {s}", .{ if (name_changed) "switched" else "reloaded", new.effect });
-
-        // Shader — explicit config, else the effect's default.
-        const desired = if (new.shader.len > 0) new.shader else self.fx().defaultShader();
-        const new_path = try config_mod.expandHome(self.allocator, desired);
-        if (std.mem.eql(u8, new_path, self.shader_path)) {
+        if (theme_changed) {
+            self.pal = new_pal;
+            log.info("theme reloaded: {s}", .{new.theme orelse "(none)"});
+        }
+        if (new_prog) |prog| {
+            self.prog.deinit();
+            self.prog = prog;
+            self.allocator.free(self.shader_path);
+            self.shader_path = new_path;
+            log.info("shader reloaded: {s}", .{new_path});
+        } else {
             self.allocator.free(new_path);
-            if (self.pal) |*p| self.prog.setPalette(p);
+        }
+    }
+
+};
+
+const WallpaperItem = struct {
+    name: []u8,
+    mtime: i128 = 0,
+};
+
+fn appendWallpaperItem(items: *std.ArrayList(WallpaperItem), allocator: std.mem.Allocator, name: []u8, mtime: i128) !void {
+    for (items.items) |it| {
+        if (std.mem.eql(u8, it.name, name)) {
+            allocator.free(name);
             return;
         }
-        errdefer self.allocator.free(new_path);
-        var new_prog = try compileShader(self.allocator, new_path);
-        if (self.pal) |*p| new_prog.setPalette(p);
-        self.prog.deinit();
-        self.prog = new_prog;
-        log.info("shader reloaded: {s}", .{new_path});
-        self.allocator.free(self.shader_path);
-        self.shader_path = new_path;
     }
-};
+    items.append(allocator, .{ .name = name, .mtime = mtime }) catch |err| {
+        allocator.free(name);
+        return err;
+    };
+}
+
+fn wallpaperPathOrder(a: []const u8, b: []const u8) std.math.Order {
+    const folded = std.ascii.orderIgnoreCase(a, b);
+    if (folded != .eq) return folded;
+    return std.mem.order(u8, a, b);
+}
+
+fn wallpaperItemLessAsc(_: void, a: WallpaperItem, b: WallpaperItem) bool {
+    return wallpaperPathOrder(a.name, b.name) == .lt;
+}
+
+fn wallpaperItemLessDesc(_: void, a: WallpaperItem, b: WallpaperItem) bool {
+    return wallpaperPathOrder(b.name, a.name) == .lt;
+}
+
+fn wallpaperItemLessNewest(_: void, a: WallpaperItem, b: WallpaperItem) bool {
+    if (a.mtime != b.mtime) return a.mtime > b.mtime;
+    return wallpaperPathOrder(a.name, b.name) == .lt;
+}
+
+fn wallpaperItemLessOldest(_: void, a: WallpaperItem, b: WallpaperItem) bool {
+    if (a.mtime != b.mtime) return a.mtime < b.mtime;
+    return wallpaperPathOrder(a.name, b.name) == .lt;
+}
 
 fn strEql(a: ?[]const u8, b: ?[]const u8) bool {
     if (a == null and b == null) return true;
