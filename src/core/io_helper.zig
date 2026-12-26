@@ -113,16 +113,71 @@ pub fn exists(path: []const u8) bool {
     return true;
 }
 
-pub const system_data_dir = "/usr/share/hyprglaze";
+fn isFile(path: []const u8) bool {
+    const st = std.Io.Dir.cwd().statFile(io(), path, .{}) catch return false;
+    return st.kind == .file;
+}
+
+fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
+    const z = std.c.getenv(name) orelse return null;
+    return std.mem.span(z);
+}
+
+fn absoluteNonEmpty(path: ?[]const u8) ?[]const u8 {
+    const p = path orelse return null;
+    if (p.len == 0 or !std.fs.path.isAbsolute(p)) return null;
+    return p;
+}
+
+fn checkDataDir(buf: *[512]u8, dir: []const u8, path: []const u8) ?[]const u8 {
+    const full = std.fmt.bufPrint(buf, "{s}/hyprglaze/{s}", .{ dir, path }) catch return null;
+    return if (isFile(full)) full else null;
+}
+
+const DataPathEnv = struct {
+    xdg_data_home: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+    xdg_data_dirs: ?[]const u8 = null,
+};
+
+fn resolveDataPathEnv(path: []const u8, buf: *[512]u8, env: DataPathEnv) ?[]const u8 {
+    if (isFile(path)) return path;
+    if (std.fs.path.isAbsolute(path)) return null;
+
+    // XDG_DATA_HOME or ~/.local/share. Empty or relative values are invalid
+    // per the XDG base directory spec and fall back to the default.
+    if (absoluteNonEmpty(env.xdg_data_home)) |xdg| {
+        if (checkDataDir(buf, xdg, path)) |p| return p;
+    } else if (absoluteNonEmpty(env.home)) |home| {
+        const full = std.fmt.bufPrint(buf, "{s}/.local/share/hyprglaze/{s}", .{ home, path }) catch null;
+        if (full) |p| if (isFile(p)) return p;
+    }
+
+    // XDG_DATA_DIRS (default: /usr/local/share:/usr/share). Relative entries
+    // are invalid and ignored.
+    const default_data_dirs = "/usr/local/share:/usr/share";
+    const data_dirs = if (env.xdg_data_dirs) |z|
+        (if (z.len > 0) z else default_data_dirs)
+    else
+        default_data_dirs;
+    var it = std.mem.splitScalar(u8, data_dirs, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0 or !std.fs.path.isAbsolute(dir)) continue;
+        if (checkDataDir(buf, dir, path)) |p| return p;
+    }
+
+    return null;
+}
 
 /// Resolve a shipped data file (shader, sprite): as given if it exists
-/// (relative to the CWD, or absolute), else under /usr/share/hyprglaze/.
+/// (relative to the CWD, or absolute), else under XDG/system data dirs.
 /// Null when neither exists.
 pub fn resolveDataPath(path: []const u8, buf: *[512]u8) ?[]const u8 {
-    if (exists(path)) return path;
-    if (std.fs.path.isAbsolute(path)) return null;
-    const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ system_data_dir, path }) catch return null;
-    return if (exists(full)) full else null;
+    return resolveDataPathEnv(path, buf, .{
+        .xdg_data_home = getenvSlice("XDG_DATA_HOME"),
+        .home = getenvSlice("HOME"),
+        .xdg_data_dirs = getenvSlice("XDG_DATA_DIRS"),
+    });
 }
 
 test "file helpers take relative paths" {
@@ -134,6 +189,64 @@ test "file helpers take relative paths" {
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings("shaders/flux.frag", resolveDataPath("shaders/flux.frag", &buf).?);
     try std.testing.expect(resolveDataPath("/nonexistent/x.frag", &buf) == null);
+}
+
+test "resolveDataPath uses XDG data dirs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const i = io();
+    const rel = "shaders/__hyprglaze_resolve_test__.frag";
+    try tmp.dir.createDirPath(i, "xdg/hyprglaze/shaders");
+    try tmp.dir.writeFile(i, .{ .sub_path = "xdg/hyprglaze/" ++ rel, .data = "x" });
+    try tmp.dir.createDirPath(i, "home/.local/share/hyprglaze/shaders");
+    try tmp.dir.writeFile(i, .{ .sub_path = "home/.local/share/hyprglaze/" ++ rel, .data = "x" });
+    try tmp.dir.createDirPath(i, "data/hyprglaze/shaders");
+    try tmp.dir.writeFile(i, .{ .sub_path = "data/hyprglaze/" ++ rel, .data = "x" });
+    try tmp.dir.createDirPath(i, "xdg/hyprglaze/shaders/__hyprglaze_resolve_dir__.frag");
+
+    var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const parent_len = try tmp.parent_dir.realPath(i, &parent_buf);
+    const parent_abs = parent_buf[0..parent_len];
+
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_abs = try std.fmt.bufPrint(&tmp_buf, "{s}/{s}", .{ parent_abs, tmp.sub_path[0..] });
+    var xdg_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const xdg_abs = try std.fmt.bufPrint(&xdg_buf, "{s}/xdg", .{tmp_abs});
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_abs = try std.fmt.bufPrint(&home_buf, "{s}/home", .{tmp_abs});
+    var data_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const data_abs = try std.fmt.bufPrint(&data_buf, "{s}/data", .{tmp_abs});
+
+    var buf: [512]u8 = undefined;
+    var expected_buf: [512]u8 = undefined;
+
+    const expected_xdg = try std.fmt.bufPrint(&expected_buf, "{s}/hyprglaze/{s}", .{ xdg_abs, rel });
+    try std.testing.expectEqualStrings(expected_xdg, resolveDataPathEnv(rel, &buf, .{
+        .xdg_data_home = xdg_abs,
+        .home = home_abs,
+    }).?);
+
+    const expected_home = try std.fmt.bufPrint(&expected_buf, "{s}/.local/share/hyprglaze/{s}", .{ home_abs, rel });
+    try std.testing.expectEqualStrings(expected_home, resolveDataPathEnv(rel, &buf, .{
+        .xdg_data_home = "",
+        .home = home_abs,
+    }).?);
+    try std.testing.expectEqualStrings(expected_home, resolveDataPathEnv(rel, &buf, .{
+        .xdg_data_home = "relative",
+        .home = home_abs,
+    }).?);
+
+    var dirs_buf: [512]u8 = undefined;
+    const dirs = try std.fmt.bufPrint(&dirs_buf, "relative:{s}", .{data_abs});
+    const expected_data = try std.fmt.bufPrint(&expected_buf, "{s}/hyprglaze/{s}", .{ data_abs, rel });
+    try std.testing.expectEqualStrings(expected_data, resolveDataPathEnv(rel, &buf, .{
+        .xdg_data_dirs = dirs,
+    }).?);
+
+    try std.testing.expect(resolveDataPathEnv("shaders/__hyprglaze_resolve_dir__.frag", &buf, .{
+        .xdg_data_home = xdg_abs,
+    }) == null);
 }
 
 // libc shims, shared across modules so each one doesn't redeclare the externs.
