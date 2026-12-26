@@ -38,6 +38,7 @@ const darkwave = @import("effects/darkwave.zig");
 const skein = @import("effects/skein.zig");
 const dither = @import("effects/dither.zig");
 const snow = @import("effects/snow.zig");
+const none = @import("effects/none.zig");
 
 /// Class and title of one mapped window (truncated copies), parallel to
 /// `FrameState.windows` by index.
@@ -102,6 +103,7 @@ pub const FrameState = struct {
 ///   including stopping any background threads. It runs with the context
 ///   that created the effect's GL names still current.
 pub const Effect = union(enum) {
+    none: none.Context,
     particles: particles.Context,
     windowglow: windowglow.Context,
     glitch: glitch.Context,

@@ -32,7 +32,7 @@ void main() {
     float bright = min(both, 1.0);
     float hot = max(both - 1.0, 0.0);
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.094, 0.094, 0.133);
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.094, 0.094, 0.133)));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.9);
     vec3 lamp = mix(bg, mix(hue, fg, 0.3 * hot), bright);
 

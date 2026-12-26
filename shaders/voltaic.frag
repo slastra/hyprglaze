@@ -97,7 +97,7 @@ void main() {
     vec2 fc = gl_FragCoord.xy;
     vec2 uv = fc / iResolution.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.015, 0.018, 0.030);
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.015, 0.018, 0.030)));
     vec3 gcol = glowColor();
     vec3 ccol = coreColor();
 

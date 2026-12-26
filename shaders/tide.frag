@@ -30,7 +30,7 @@ void main() {
     float yn = fc.y / res.y;
 
     // Palette
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.07, 0.06, 0.1);
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.07, 0.06, 0.1)));
     vec3 liquid_deep = (iPaletteSize > 3) ? iPalette[3] : vec3(0.08, 0.22, 0.48);
     vec3 liquid_shallow = (iPaletteSize > 5) ? iPalette[5] : vec3(0.35, 0.65, 0.90);
     vec3 surface_col = (iPaletteSize > 14) ? iPalette[14] : iPaletteFg;

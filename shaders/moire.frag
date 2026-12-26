@@ -76,7 +76,7 @@ vec2 deflect(vec2 p) {
 void main() {
     vec2 fc = gl_FragCoord.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.01, 0.012, 0.025);
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.01, 0.012, 0.025)));
     vec3 fg = (iPaletteSize > 0) ? iPaletteFg : vec3(0.85);
 
     vec2 D = deflect(fc);

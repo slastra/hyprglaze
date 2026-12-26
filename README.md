@@ -91,6 +91,8 @@ sudo zig build --release=safe --prefix /usr
 ```
 hyprglaze --effect fire --theme "Rosé Pine"
 hyprglaze --output DP-1           # render on a specific monitor
+hyprglaze --shader-dir /path/to/shaders
+hyprglaze --sprite-dir /path/to/sprites
 hyprglaze --list-effects          # list available effects
 hyprglaze --list-themes           # list available themes
 hyprglaze --set-theme "Nord"      # persist a theme to the config file (hot-reloads)
@@ -125,7 +127,7 @@ happens when a monitor goes away and comes back.
 hyprglaze reads `~/.config/hypr/hyprglaze.toml` and reloads it live. A minimal config:
 
 ```toml
-effect = "fluid"
+# effect = "fluid"   # omit for no effect (wallpaper/color only)
 theme = "Rosé Pine"
 
 [transition]
@@ -133,6 +135,63 @@ duration = 0.25
 
 [particles]           # each effect reads its own section
 count = 60
+```
+
+Wallpaper/effect options (global, per monitor, or per workspace):
+
+```toml
+theme = "Tokyo Night"
+effect = "particles"
+# effects = ["snow", "fluid", "none"]      # optional rotation list
+# effect_order = "random"                  # default|random|random-shuffle|ascending|descending|newest|oldest
+# effect_interval = 600                    # seconds, or [min, max]
+
+wallpaper = "~/Pictures/wallpapers"        # file, directory, or list via wallpapers = [...]
+# wallpapers = ["~/Pictures/a.jpg", "~/Pictures/wallpapers"]
+wallpaper_fit = "cover"                    # fill|cover|contain|tile
+wallpaper_recursive = false                # also scan subdirectories of wallpaper dirs
+wallpaper_order = "random"                 # default|random|random-shuffle|ascending|descending|newest|oldest
+wallpaper_interval = [300, 900]            # fixed seconds, or [min, max]
+wallpaper_rotation_defer_while_visible = true
+preload_wallpapers = true                  # default: true, per-workspace overrideable
+# shader_dir = "/path/to/shaders"          # optional override
+# sprite_dir = "/path/to/sprites"          # optional override
+```
+
+Wallpaper rotation works with a single file, a single directory (including one
+image directory), or a mixed list of files and directories; directories are
+expanded and all candidates are ordered together. `ascending`/`descending` sort
+by path, `newest`/`oldest` by file modification time, `random` picks a random
+sequence per session/workspace without immediate repeats, and `random-shuffle`
+walks a deterministic shuffled full cycle. For effect lists, `newest`/`oldest`
+have no meaning and behave like `ascending`. With
+`wallpaper_rotation_defer_while_visible = true`, a rotation that comes due on
+the visible workspace is preloaded and applied when that workspace is hidden.
+`preload_wallpapers = false` disables both startup preloading and ahead-of-time
+rotation decoding (globally or per monitor/workspace). Preloaded images are
+decoded once into shared memory and reused across monitor instances. All
+options are also available as CLI flags (CLI overrides config); when both
+`--effect`/`--effects` or `--wallpaper`/`--wallpapers` are given, the last one
+wins, and an empty list (`--wallpapers ""` / `--effects ""`) explicitly clears
+the wallpaper / selects `none`. `tile` repeats the image at its native pixel
+size. `default` is an alias for `random`.
+
+Per-monitor blocks (`[monitor."NAME"]`, one config for multiple instances), wildcard defaults (`[monitor."*"]`), and per-workspace overrides (`[workspace.N]`) are supported. Precedence: `CLI > [workspace.N] > [monitor."NAME"] > [monitor."*"] > global`.
+
+```toml
+[monitor."DP-1"]
+wallpaper = "~/Pictures/DP1"
+wallpaper_order = "random-shuffle"
+wallpaper_interval = [300, 900]
+
+[workspace.1]
+effect = "snow"
+wallpaper = "~/Pictures/ws1.jpg"
+
+[workspace.2]
+effects = ["fire", "particles"]
+effect_order = "random"
+effect_interval = [120, 300]
 ```
 
 Audio-reactive effects auto-detect the output monitor; set `sink` in an effect's

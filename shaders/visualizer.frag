@@ -58,7 +58,7 @@ void main() {
     vec2 fc = gl_FragCoord.xy;
     vec2 uv = fc / iResolution.xy;
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.02);
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.02)));
     vec3 col = bg;
     vec3 wave_col = (iPaletteSize > 5) ? iPalette[5] : vec3(0.5, 0.8, 1.0);
 

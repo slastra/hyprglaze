@@ -83,7 +83,7 @@ void main() {
     vec2 p = (gl_FragCoord.xy - res * 0.5) / unit;
     vec2 wrap = res / unit;   // screen size in blob units
 
-    vec3 bg = (iPaletteSize > 0) ? iPaletteBg : vec3(0.07, 0.06, 0.1);
+    vec3 bg = wallpaperBg(gl_FragCoord.xy, iResolution, ((iPaletteSize > 0) ? iPaletteBg : vec3(0.07, 0.06, 0.1)));
 
     vec3 front = iBlobFront;
     vec3 back = iBlobBack;
